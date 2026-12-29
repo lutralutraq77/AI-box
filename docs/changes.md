@@ -1,0 +1,13 @@
+# Decisions
+
+- **No network at all in the box, and a guard outside it** (instead of a firewall inside). A firewall needs administrator powers in the box. A box without a network can't leak by a forgotten rule, and it works the same with Podman and Docker. The two are connected by a socket file.
+- **A one-year token instead of a normal sign-in.** It works for all projects while each keeps its own chat history. It can't start Remote Control or reach claude.ai connectors.
+- **git's settings and hooks are locked, and `.git` is mounted on itself.** Otherwise Claude could write a hook that runs with your rights when you use git outside the box. Mounting the folder stops it from being moved away and replaced.
+- **SELinux labels are off for the box** (`label=disable`). With them on, Fedora would block the project folder, or its labels would have to be changed. Not yet tried on Fedora.
+- **Docker without administrator rights isn't supported.** It would make Claude the administrator inside the box. Podman does this well.
+- **Rewritten in Rust** (2026-12-29, the user's wish; it was Bash and Python before). It does the same: the old tests passed on it unchanged before they were rewritten too.
+- **Only Rust's standard library.** A tool that guards your files shouldn't bring other people's code along. The price is a few small parts of our own, such as SHA-256, tested with the official examples.
+- **The installer builds it in a container without a network.** So nobody needs Rust on the server, and nobody has to trust a ready-made program.
+- **One finished program without outside parts** (musl, built in), so the same file works on every server and in the box.
+- **A menu, drawn for e-ink** (2026-12-29, the user's choice). White on black, with black on white as a setting, no animation, big tiles that fill the terminal, one key press or click per action, whole pages instead of scrolling, and a number that always means the same thing. The commands stay for scripts.
+- **Renamed from claude-box to AI Box** (2026-12-29, the user's wish). The command is `ai-box`. The repository keeps its old address until the user renames it on GitHub.
