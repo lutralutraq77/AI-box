@@ -1,0 +1,16 @@
+name: checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [podman, docker]
+    env:
+      CLAUDE_BOX_ENGINE: ${{ matrix.engine }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: bash scripts/check.sh

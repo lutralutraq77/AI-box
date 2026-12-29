@@ -1,0 +1,485 @@
+#!/usr/bin/env bash
+# claude-box: runs Claude Code in a closed container that sees only the folder you start it in.
+# shellcheck disable=SC2030,SC2031  # login works in a subshell on purpose
+set -euo pipefail
+umask 077
+
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+IMAGE_DIR="$(dirname "$SELF")/image"
+ME="$(id -u)"
+CONFIG="${HOME:?}/.config/claude-box"
+DATA="$HOME/.local/share/claude-box"
+ENGINE=""
+SESSION=""
+# The tests set CLAUDE_BOX_TEST, so that they never touch your own boxes
+NAME="claude-box${CLAUDE_BOX_TEST:+-test}-$ME"
+TAG="localhost/claude-box:${CLAUDE_BOX_TEST:+test-}u$ME"
+
+say() { printf 'claude-box: %s\n' "$*" >&2; }
+die() { say "$@"; exit 1; }
+
+usage() {
+  cat <<'TEXT'
+claude-box runs Claude Code in a closed container that sees only the folder you start it in.
+
+  claude-box                  start Claude in this folder
+  claude-box -p "question"    anything that starts with - goes to Claude itself
+  claude-box shell            look around in the box yourself
+  claude-box allow [site]     let this project reach a site, such as github.com or *.example.com
+                              (without a site: show the list)
+  claude-box block <site>     take a site off this project's list again
+  claude-box log              the sites this project's last session asked for
+  claude-box login            sign in again
+  claude-box update           get the newest Claude Code
+  claude-box forget           delete Claude's chat history for this project
+  claude-box uninstall        remove claude-box and everything it stored
+TEXT
+}
+
+# --- Where are we? ---------------------------------------------------------------------------
+
+# Stops unless the current folder is safe to show to Claude
+check_folder() {
+  local dir real_home home below
+  dir="$(pwd -P)"
+  real_home="$(getent passwd "$ME" | cut -d: -f6 || true)"
+  for home in "$HOME" "$real_home"; do
+    [ -n "$home" ] || continue
+    home="$(readlink -f -- "$home")"
+    case "$home/" in
+      "${dir%/}/"*) die "This folder holds your whole home folder. Go to one project's folder first: cd <folder>" ;;
+    esac
+    case "$dir/" in
+      "$home"/*)
+        below="${dir#"$home"/}"
+        case "$below" in
+          .*) die "This is a hidden folder in your home, which can hold keys and settings. Use a project's folder." ;;
+          Desktop | Documents | Downloads | Music | Pictures | Videos)
+            die "This folder holds personal files. Make a folder for the project first: mkdir <name>" ;;
+        esac ;;
+    esac
+  done
+  case "$dir/" in
+    /bin/* | /boot/* | /dev/* | /etc/* | /lib*/* | /proc/* | /root/* | /run/* | /sbin/* | /sys/* | /usr/* | \
+      /var/lib/* | /var/log/* | /var/run/* | /var/spool/*)
+      die "This folder belongs to the system. Go to a project's folder first." ;;
+  esac
+  case "$dir" in
+    / | /home | /home/* | /media | /media/* | /mnt | /opt | /srv | /tmp | /var)
+      # Somebody's home folder or a shared place, unless it is deeper down
+      case "$dir" in
+        /home/*/* | /media/*/*) ;;
+        *) die "This folder holds much more than one project. Go to the project's own folder first." ;;
+      esac ;;
+  esac
+  case "$dir" in
+    *[,\"\\]* | *[[:cntrl:]]*) die "The folder's path has a comma, quote, backslash or line break in it, which claude-box can't handle safely." ;;
+  esac
+  PROJECT="$dir"
+  PROJECT_ID="$(printf '%s' "$dir" | sha256sum | cut -c1-16)"
+  PROJECT_CONFIG="$CONFIG/projects/$PROJECT_ID"
+  PROJECT_DATA="$DATA/projects/$PROJECT_ID"
+  VOLUME="$NAME-$PROJECT_ID"
+  local short
+  short="$(basename "$dir" | tr -c 'A-Za-z0-9._\n-' '_')"
+  INSIDE="/work/$short"
+}
+
+# --- Podman or Docker ------------------------------------------------------------------------
+
+find_engine() {
+  [ "$ME" != 0 ] || die "Don't run this as root: a program that breaks out would own the server. Make a normal user with: adduser <name>"
+  local try version
+  for try in ${CLAUDE_BOX_ENGINE:-podman docker}; do
+    command -v "$try" >/dev/null || continue
+    if [ "$try" = podman ]; then
+      version="$(podman version --format '{{.Client.Version}}' 2>/dev/null || echo 0)"
+      if [ "$(printf '%s\n4.3\n' "$version" | sort -V | head -1)" != 4.3 ]; then
+        say "Podman $version is too old (4.3 or newer is needed)."
+        continue
+      fi
+      podman info >/dev/null 2>&1 || { say "Podman is installed but doesn't work. See: podman info"; continue; }
+    else
+      docker info >/dev/null 2>&1 || { say "Docker is installed but you can't use it. See: docker info"; continue; }
+      if docker info --format '{{.SecurityOptions}}' | grep -q rootless; then
+        say "Docker without administrator rights isn't supported. Install Podman."
+        continue
+      fi
+    fi
+    ENGINE="$try"
+    return
+  done
+  die "Podman is needed. On Debian or Ubuntu: sudo apt install podman   On Fedora: sudo dnf install podman"
+}
+
+source_id() { cat "$IMAGE_DIR"/{Containerfile,entry.sh,managed-settings.json,proxy.py} | sha256sum | cut -c1-16; }
+
+build() {
+  local base="${CLAUDE_BOX_BASE:-$(sed -n 's/^ARG BASE=//p' "$IMAGE_DIR/Containerfile")}"
+  mkdir -p "$DATA"
+  # Remember if this download is ours, to clean it up at the end
+  "$ENGINE" image inspect "$base" >/dev/null 2>&1 || printf '%s\n' "$base" > "$DATA/base-image"
+  local args=(build -f "$IMAGE_DIR/Containerfile" -t "$TAG"
+    --build-arg "BOX_UID=$ME" --build-arg "BOX_GID=$(id -g)"
+    --label "claude-box.source=$(source_id)")
+  args+=(--build-arg "BASE=$base")
+  "$ENGINE" "${args[@]}" "$@" "$IMAGE_DIR" >&2 || die "Building the box failed. The reason is above."
+}
+
+need_image() {
+  local have
+  have="$("$ENGINE" image inspect "$TAG" --format '{{index .Config.Labels "claude-box.source"}}' 2>/dev/null || true)"
+  if [ "$have" != "$(source_id)" ]; then
+    say "Building the box. This happens once and takes a few minutes."
+    build
+  fi
+}
+
+# Options for every container: no administrator rights, and no way to get them
+base_options() {
+  OPTIONS=(--rm --pull never --stop-timeout 1 --user "$ME:$(id -g)" --cap-drop ALL
+    --security-opt no-new-privileges
+    # SELinux would stop the box from reading the project. The other walls stay up.
+    --security-opt label=disable
+    --label "claude-box.owner=$NAME" --label "claude-box.pid=$$")
+  if [ "$ENGINE" = podman ]; then
+    OPTIONS+=(--userns=keep-id --http-proxy=false)
+  else
+    OPTIONS+=(--pids-limit 8192)
+  fi
+}
+
+mount_option() { # <outside> <inside> [ro]
+  printf 'type=bind,src=%s,dst=%s%s' "$1" "$2" "${3:+,readonly}"
+}
+
+# --- The walls -------------------------------------------------------------------------------
+
+# Files with secrets in this project, each followed by a zero byte
+find_secrets() {
+  local file target
+  # Folders of yours that are closed to reading could be opened by Claude, and can't be checked
+  file="$(find "$PROJECT" -type d -user "$ME" ! \( -readable -executable \) -print -prune 2>/dev/null | head -1 || true)"
+  [ -z "$file" ] || { say "Can't look for secrets in $file, because it is closed to reading."; return 1; }
+  {
+    find "$PROJECT" \( -type d ! \( -readable -executable \) -prune \) -o \( -type f -o -type l \) \( \
+      -name '.env*' -o -name '*.env' -o -name 'id_rsa*' -o -name 'id_dsa*' -o -name 'id_ecdsa*' -o -name 'id_ed25519*' \
+      -o -name '*.p12' -o -name '*.pfx' -o -name '*.kdbx' -o -name '*.ppk' -o -name '.netrc' -o -name '.pypirc' \
+      -o -name '.git-credentials' \) \
+      ! -name '*.example' ! -name '*.sample' ! -name '*.template' ! -name '*.pub' -print0
+    # These endings are also used for public certificates, so look inside
+    find "$PROJECT" \( -type d ! \( -readable -executable \) -prune \) -o \( -type f -o -type l \) \( \
+      -name '*.pem' -o -name '*.key' -o -name '.npmrc' \) -print0 |
+      { xargs -0 -r grep -lZE -e 'PRIVATE KEY|_authToken|_password|_auth *=' -- 2>/dev/null || true; }
+  } | while IFS= read -r -d '' file; do
+    # A link: hide what it leads to, if that is in the project
+    target="$(readlink -f -- "$file")" || continue
+    [ -f "$target" ] || continue
+    case "$target" in
+      "$PROJECT"/*) printf '%s\0' "$target" ;;
+    esac
+  done | sort -zu
+}
+
+# Every place where git keeps settings that can start programs on your server
+git_folders() {
+  local git
+  find "$PROJECT" -name .git -type d -print0 -prune 2>/dev/null | while IFS= read -r -d '' git; do
+    printf '%s\0' "$git"
+    [ ! -d "$git/modules" ] || find "$git/modules" -name HEAD -type f -printf '%h\0' 2>/dev/null
+  done
+}
+
+git_fingerprint() {
+  local git file
+  git_folders | while IFS= read -r -d '' git; do
+    find "$git" -maxdepth 2 -type f \( -path '*/hooks/*' -o -path '*/config' -o -path '*/config.worktree' \) -print0
+  done | sort -z | while IFS= read -r -d '' file; do
+    printf '%s %s\n' "$(sha256sum < "$file" | cut -c1-64)" "${file#"$PROJECT"/}"
+  done
+  find "$PROJECT" -name .git ! -type d -printf 'link %P\n' 2>/dev/null | sort
+}
+
+# Fills BOX with the options for the container that Claude runs in
+box_options() {
+  local file inside git
+  base_options
+  # shellcheck disable=SC2054  # the commas belong to the options
+  BOX=("${OPTIONS[@]}" --network none
+    --name "$SESSION-box" --hostname claude-box
+    --mount "type=volume,src=$VOLUME,dst=/home/claude"
+    --mount "$(mount_option "$PROJECT" "$INSIDE")"
+    --mount "$(mount_option "$TEMP/net" /run/claude-box/net ro)"
+    --workdir "$INSIDE"
+    --env HOME=/home/claude
+    --env "TERM=${TERM:-xterm-256color}" --env "COLORTERM=${COLORTERM:-}" --env LANG=C.UTF-8
+    --env HTTPS_PROXY=http://127.0.0.1:3128 --env HTTP_PROXY=http://127.0.0.1:3128
+    --env https_proxy=http://127.0.0.1:3128 --env http_proxy=http://127.0.0.1:3128
+    --env NO_PROXY=localhost,127.0.0.1,::1 --env no_proxy=localhost,127.0.0.1,::1
+    --env NODE_USE_ENV_PROXY=1
+    --env GIT_AUTHOR_NAME=claude-box --env GIT_AUTHOR_EMAIL=claude-box@localhost
+    --env GIT_COMMITTER_NAME=claude-box --env GIT_COMMITTER_EMAIL=claude-box@localhost
+    --env CLAUDE_CODE_OAUTH_TOKEN)
+
+  # git's settings and hooks can start programs when you use git outside the box, so Claude can't change them.
+  # The git folder itself is mounted too: that stops Claude from moving it away and making a new one.
+  while IFS= read -r -d '' git; do
+    check_path "$git"
+    if [ -L "$git/hooks" ] || [ -L "$git/config" ]; then
+      die "git's hooks or settings are links in $git. claude-box can't protect that."
+    fi
+    mkdir -p "$git/hooks"
+    inside="$INSIDE${git#"$PROJECT"}"
+    BOX+=(--mount "$(mount_option "$git" "$inside")" --mount "$(mount_option "$git/hooks" "$inside/hooks" ro)")
+    for file in config config.worktree; do
+      [ ! -f "$git/$file" ] || BOX+=(--mount "$(mount_option "$git/$file" "$inside/$file" ro)")
+    done
+  done < <(git_folders)
+
+  # An empty file over each secret
+  : > "$TEMP/empty"
+  : > "$TEMP/hidden"
+  HIDDEN=0
+  find_secrets > "$TEMP/secrets" || die "Claude was not started."
+  while IFS= read -r -d '' file; do
+    check_path "$file"
+    inside="$INSIDE${file#"$PROJECT"}"
+    BOX+=(--mount "$(mount_option "$TEMP/empty" "$inside" ro)")
+    printf '%s\0' "$inside" >> "$TEMP/hidden"
+    HIDDEN=$((HIDDEN + 1))
+  done < "$TEMP/secrets"
+  BOX+=(--mount "$(mount_option "$TEMP/hidden" /run/claude-box/hidden ro)")
+}
+
+check_path() {
+  case "$1" in
+    *[,\"\\]* | *[[:cntrl:]]*) die "This path has a comma, quote, backslash or line break in it, so it can't be protected: $(printf '%q' "$1")" ;;
+  esac
+}
+
+start_guard() {
+  base_options
+  mkdir -p "$TEMP/net" "$TEMP/log" "$TEMP/rules" "$PROJECT_CONFIG"
+  cp "$IMAGE_DIR/allowed-sites" "$TEMP/rules/always"
+  touch "$PROJECT_CONFIG/allowed-sites"
+  "$ENGINE" run -d "${OPTIONS[@]}" --name "$SESSION-guard" --read-only \
+    --mount "$(mount_option "$TEMP/net" /net)" \
+    --mount "$(mount_option "$TEMP/log" /log)" \
+    --mount "$(mount_option "$TEMP/rules" /rules ro)" \
+    --mount "$(mount_option "$PROJECT_CONFIG" /project-rules ro)" \
+    --entrypoint python3 "$TAG" \
+    /usr/local/lib/claude-box/proxy.py /net/guard /log/log /rules/always /project-rules/allowed-sites \
+    >/dev/null || die "The network guard didn't start, so Claude wasn't started either."
+  local _
+  for _ in $(seq 150); do
+    [ ! -S "$TEMP/net/guard" ] || return 0
+    sleep 0.1
+  done
+  "$ENGINE" logs "$SESSION-guard" >&2 || true
+  die "The network guard doesn't answer, so Claude wasn't started."
+}
+
+clean_up() {
+  local code=$?
+  trap - EXIT
+  trap '' HUP INT TERM
+  if [ -n "$SESSION" ]; then
+    # One at a time: Podman stops at the first one that is already gone
+    "$ENGINE" rm -f "$SESSION-box" >/dev/null 2>&1 || true
+    "$ENGINE" rm -f "$SESSION-guard" >/dev/null 2>&1 || true
+  fi
+  [ -z "${TEMP:-}" ] || rm -rf -- "$TEMP"
+  exit "$code"
+}
+
+still_running() { grep -qs claude-box "/proc/$1/cmdline"; }
+
+# What an earlier session left when it was cut off, for example by a power cut
+remove_leftovers() {
+  local id pid dir
+  for id in $("$ENGINE" ps -aq --filter "label=claude-box.owner=$NAME"); do
+    pid="$("$ENGINE" inspect "$id" --format '{{index .Config.Labels "claude-box.pid"}}' 2>/dev/null || true)"
+    still_running "$pid" || "$ENGINE" rm -f "$id" >/dev/null 2>&1 || true
+  done
+  for dir in "$DATA"/session.*; do
+    [ -d "$dir" ] || continue
+    still_running "$(cat "$dir/pid" 2>/dev/null || true)" || rm -rf -- "$dir"
+  done
+}
+
+start_session() {
+  mkdir -p "$CONFIG/projects" "$PROJECT_DATA"
+  need_image
+  remove_leftovers
+  TEMP="$(mktemp -d "$DATA/session.XXXXXXXX")"
+  printf '%s\n' "$$" > "$TEMP/pid"
+  SESSION="$NAME-${TEMP##*.}"
+  trap clean_up EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  start_guard
+}
+
+# Runs a command in the box, connected to your terminal
+run_box() {
+  local terminal=(-i)
+  if [ -t 0 ] && [ -t 1 ]; then terminal+=(-t); fi
+  # In the background, because otherwise this script would only notice after Claude has stopped that your
+  # connection to the server is gone. It still has your keyboard and screen.
+  "$ENGINE" run "${terminal[@]}" "${BOX[@]}" "$TAG" "$@" <&0 &
+  wait $!
+}
+
+# --- Commands --------------------------------------------------------------------------------
+
+login() {
+  local token="" more
+  [ -t 0 ] || die "Signing in needs a terminal. Run: claude-box login"
+  # A folder with nothing in it, so there is nothing to see while you sign in
+  mkdir -p "$DATA/sign-in"
+  (
+    cd "$DATA/sign-in"
+    PROJECT="$PWD" PROJECT_ID=sign-in INSIDE=/work/sign-in VOLUME="$NAME-sign-in"
+    PROJECT_CONFIG="$CONFIG/projects/sign-in" PROJECT_DATA="$DATA/projects/sign-in"
+    start_session
+    box_options
+    say "Open the link below on any computer, say yes, and paste the code here."
+    unset CLAUDE_CODE_OAUTH_TOKEN
+    run_box claude setup-token
+  ) || die "Signing in didn't work. Try again: claude-box login"
+  "$ENGINE" volume rm "$NAME-sign-in" >/dev/null 2>&1 || true
+  printf '\nPaste the long token from above (starts with sk-ant-oat) and press Enter. It stays invisible: ' >&2
+  IFS= read -rs token || true
+  # A token that was copied over two lines
+  while IFS= read -rs -t 0.3 more; do token+="$more"; done
+  printf '\n' >&2
+  token="$(printf '%s' "$token" | tr -d '[:space:]')"
+  [[ "$token" =~ ^sk-ant-oat[A-Za-z0-9_-]{20,}$ ]] || die "That doesn't look like the token. Try again: claude-box login"
+  mkdir -p "$CONFIG"
+  printf '%s\n' "$token" > "$CONFIG/token.new"
+  mv "$CONFIG/token.new" "$CONFIG/token"
+  say "Signed in. The token works for a year and is stored in $CONFIG/token"
+}
+
+start() {
+  local code=0 before after blocked
+  if [ "$1" = claude ] && [ ! -s "$CONFIG/token" ]; then login; fi
+  start_session
+  box_options
+  CLAUDE_CODE_OAUTH_TOKEN="$(cat "$CONFIG/token" 2>/dev/null || true)"
+  export CLAUDE_CODE_OAUTH_TOKEN
+  [ "$HIDDEN" = 0 ] || say "Hidden from Claude: $HIDDEN file(s) with secrets."
+  if [ -f "$PROJECT/.git/config" ] && grep -qE '://[^/@ ]+:[^/@ ]+@' "$PROJECT/.git/config"; then
+    die "The file .git/config has a password in a web address, and Claude could read it. Take it out first: git remote set-url origin <address without the password>"
+  fi
+  before="$(git_fingerprint)"
+  run_box "$@" || code=$?
+  after="$(git_fingerprint)"
+  cp "$TEMP/log/log" "$PROJECT_DATA/last-network-log" 2>/dev/null || true
+  blocked="$(awk -F'\t' '$1 == "blocked" { print "  " $2 " (" $3 ")" }' "$TEMP/log/log" | sort -u)"
+  if [ -n "$blocked" ]; then
+    say "Blocked in this session:"
+    printf '%s\n' "$blocked" >&2
+    say "To let this project reach a site: claude-box allow <site>"
+  fi
+  if [ "$before" != "$after" ]; then
+    say "WARNING: git settings or hooks appeared or changed in this session. They can start programs when you"
+    say "use git here, outside the box. Look at these before you do:"
+    diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") | sed -nE 's/^[<>] [^ ]+ /  /p' | sort -u | cat -v >&2 || true
+  fi
+  return "$code"
+}
+
+allow() {
+  local site="${1:-}" file="$PROJECT_CONFIG/allowed-sites"
+  if [ -z "$site" ]; then
+    echo "Always allowed:"
+    grep -v '^#' "$IMAGE_DIR/allowed-sites" | sed 's/^/  /'
+    echo "Allowed for this project:"
+    { cat "$file" 2>/dev/null || true; } | sed 's/^/  /'
+    return
+  fi
+  site="$(printf '%s' "$site" | tr '[:upper:]' '[:lower:]')"
+  [[ "$site" =~ ^(\*\.)?([a-z0-9_]([a-z0-9_-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$ ]] ||
+    die "Give only the site's name, such as github.com or *.example.com. Addresses made of numbers can't be allowed."
+  mkdir -p "$PROJECT_CONFIG"
+  grep -qxF -- "$site" "$file" 2>/dev/null || printf '%s\n' "$site" >> "$file"
+  say "This project can now reach $site. It works straight away. Claude can also send things there."
+}
+
+block() {
+  local site="${1:-}" file="$PROJECT_CONFIG/allowed-sites" rest
+  [ -n "$site" ] || die "Which site? For example: claude-box block github.com"
+  grep -qxF -- "$site" "$file" 2>/dev/null || die "$site isn't on this project's list. See: claude-box allow"
+  rest="$(grep -vxF -- "$site" "$file" || true)"
+  printf '%s' "${rest:+$rest$'\n'}" > "$file"
+  say "This project can't reach $site any more."
+}
+
+show_log() {
+  [ -f "$PROJECT_DATA/last-network-log" ] || die "There is no log for this folder yet."
+  awk -F'\t' '$1 != "started" { print $1 "  " $2 ($3 ? "  (" $3 ")" : "") }' "$PROJECT_DATA/last-network-log" | sort | uniq -c
+}
+
+update() {
+  local old new
+  old="$("$ENGINE" image inspect "$TAG" --format '{{.Id}}' 2>/dev/null || true)"
+  if [ -n "${CLAUDE_BOX_BASE:-}" ]; then build --no-cache; else build --pull --no-cache; fi
+  new="$("$ENGINE" image inspect "$TAG" --format '{{.Id}}')"
+  if [ -n "$old" ] && [ "$old" != "$new" ]; then
+    "$ENGINE" image rm "$old" >/dev/null 2>&1 || true
+  fi
+  say "Done: $("$ENGINE" run --rm --pull never --network none --entrypoint claude "$TAG" --version)"
+}
+
+sure() { # <question> [--yes]
+  local answer
+  [ "${2:-}" != --yes ] || return 0
+  [ -t 0 ] || die "Add --yes to do this without a question."
+  read -rp "$1 Type yes: " answer
+  [ "$answer" = yes ] || die "Nothing was changed."
+}
+
+forget() {
+  sure "Delete Claude's chat history for $PROJECT? The project itself stays." "${1:-}"
+  if "$ENGINE" volume inspect "$VOLUME" >/dev/null 2>&1; then
+    "$ENGINE" volume rm "$VOLUME" >/dev/null || die "Is Claude still running in this folder? Stop it first."
+  fi
+  rm -rf -- "$PROJECT_DATA"
+  say "Deleted. Anthropic's own copy follows your privacy settings: https://claude.ai/settings/data-privacy-controls"
+}
+
+uninstall() {
+  local id base
+  sure "Remove claude-box, its sign-in and all of its chat histories? Your projects stay." "${1:-}"
+  for id in $("$ENGINE" ps -aq --filter "label=claude-box.owner=$NAME"); do "$ENGINE" rm -f "$id" >/dev/null; done
+  for id in $("$ENGINE" volume ls -q --filter "name=$NAME-" | grep "^$NAME-" || true); do "$ENGINE" volume rm "$id" >/dev/null; done
+  "$ENGINE" image rm -f "$TAG" >/dev/null 2>&1 || true
+  base="$(cat "$DATA/base-image" 2>/dev/null || true)"
+  [ -z "$base" ] || "$ENGINE" image rm "$base" >/dev/null 2>&1 || true
+  if [ "$(readlink -f -- "$HOME/.local/bin/claude-box" 2>/dev/null)" = "$SELF" ]; then rm -f -- "$HOME/.local/bin/claude-box"; fi
+  rm -rf -- "$CONFIG" "$DATA"
+  say "Removed. Your projects weren't touched."
+  say "The sign-in token still exists at Anthropic until you end it: https://claude.ai/settings/claude-code"
+  [ "$ENGINE" != docker ] || say "Docker may keep some build files. To clear those of all your projects: docker builder prune"
+}
+
+main() {
+  case "${1:-}" in
+    -h | --help | help) usage; return ;;
+  esac
+  case "${1:-}" in
+    "" | -*) check_folder; find_engine; start claude "$@" ;;
+    shell) check_folder; find_engine; start bash ;;
+    allow | block) check_folder; "$@" ;;
+    log) check_folder; show_log ;;
+    login) find_engine; login ;;
+    update) find_engine; update ;;
+    forget) check_folder; find_engine; forget "${2:-}" ;;
+    uninstall) find_engine; uninstall "${2:-}" ;;
+    *) usage >&2; die "Unknown command: $1" ;;
+  esac
+}
+
+main "$@"
