@@ -118,10 +118,13 @@ impl<I: Internet> Guard<I> {
 
     /// Read again for every connection, so that a change works straight away.
     fn is_allowed(&self, name: &str) -> bool {
-        self.rules
-            .iter()
-            .filter_map(|path| fs::read_to_string(path).ok())
-            .any(|text| sites::is_allowed(name, &sites::read(&text)))
+        // The box starts only after it heard this no
+        name != SELF_TEST
+            && self
+                .rules
+                .iter()
+                .filter_map(|path| fs::read_to_string(path).ok())
+                .any(|text| sites::is_allowed(name, &sites::read(&text)))
     }
 
     fn connect(&self, name: &str) -> std::result::Result<TcpStream, No> {
@@ -513,6 +516,20 @@ mod tests {
         assert_eq!(setup.status("other.example"), "403");
         fs::write(setup.folder.join("more-rules"), "other.example\n").unwrap();
         assert_eq!(setup.status("other.example"), "200");
+    }
+
+    #[test]
+    fn with_every_site_open_the_home_network_and_the_self_test_stay_closed() {
+        let setup = Setup::new();
+        fs::write(setup.folder.join("more-rules"), "*\n").unwrap();
+        assert_eq!(setup.status("other.example"), "200");
+        for name in ["home.example", "mixed.example", SELF_TEST] {
+            assert_eq!(setup.status(name), "403", "{name}");
+        }
+        for line in ["CONNECT 192.168.1.1:443 HTTP/1.1", "CONNECT other.example:22 HTTP/1.1"] {
+            assert_eq!(setup.ask(line, b"").0, "403", "{line}");
+        }
+        assert_eq!(setup.opened.lock().unwrap().len(), 1);
     }
 
     #[test]

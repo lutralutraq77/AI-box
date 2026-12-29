@@ -16,7 +16,7 @@ You need a Linux server, a normal user on it (not root), a Claude plan (Pro or h
    sudo apt install podman git
    ```
 
-   On Fedora: `sudo dnf install podman git`. Docker works too, if you have it already.
+   On Fedora: `sudo dnf install podman git`. Docker works too, if you have it already, but not when it was installed as a snap: that one can't open the folders it needs.
 
 2. Install ai-box:
 
@@ -50,6 +50,8 @@ The installer builds ai-box from the code you cloned, in a container without a n
 | `ai-box update` | get the newest Claude Code |
 | `ai-box forget` | delete Claude's chat history for this project |
 | `ai-box uninstall` | remove ai-box and everything it stored |
+
+Other programs, such as the AI Box plugin of a dashboard, ask it things with `ai-box program`, which lists what there is. A project whose sites were chosen there gets only those: npm, PyPI and crates.io are closed until they are switched on.
 
 To get a newer ai-box itself: `git pull` in the folder you cloned, then `bash install.sh`.
 

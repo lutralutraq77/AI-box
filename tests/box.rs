@@ -7,7 +7,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
@@ -216,6 +216,67 @@ fn test_1_exit_code_of_claude_comes_through(test: &Test) {
     assert_eq!(test.inside("exit 7").code, 7);
 }
 
+fn test_1_a_second_session_leaves_the_first_alone(test: &Test) {
+    let end = thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for(|| test.exists("running"));
+            assert_eq!(test.inside_of(&test.first(), "true").code, 0);
+            write(format!("{}/second-is-over", test.project), "");
+        });
+        test.inside("touch running; until [ -e second-is-over ]; do sleep 0.2; done; echo still-here")
+    });
+    assert!(end.out.contains("still-here"), "{}{}", end.out, end.err);
+}
+
+fn test_1_a_page_can_ask_how_things_are(test: &Test) {
+    let state = test.run(&["program", "state"]).out;
+    for part in
+        [r#""signed_in":true"#, r#""built":true"#, &format!(r#""engine":"{}""#, test.engine), r#""problems":[]"#]
+    {
+        assert!(state.contains(part), "{part}: {state}");
+    }
+    assert!(!state.contains(r#""claude":"""#), "{state}");
+    write(format!("{}/.env", test.project), MARKER);
+    write(format!("{}/code.py", test.project), "x");
+    let look = test.run(&["program", "look"]).out;
+    for part in [r#""files":2"#, r#""hidden":[".env"]"#, r#""running":false"#, r#""log":null"#] {
+        assert!(look.contains(part), "{part}: {look}");
+    }
+    let refused = finish(test.tool().args(["program", "look"]).current_dir(&test.home), "").out;
+    assert!(refused.contains(r#""kind":"home""#), "{refused}");
+}
+
+fn test_1_signing_in_works_without_a_terminal(test: &Test) {
+    let token = format!("{}/.config/ai-box/token", test.home);
+    let before = read(&token);
+    let mut child =
+        test.tool().args(["program", "login"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut told = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    told.read_line(&mut line).unwrap();
+    assert!(line.starts_with(r#"{"link":"https://claude."#), "{line}");
+    // A made-up code: Claude says no, and the old sign-in stays
+    child.stdin.take().unwrap().write_all(b"made-up#code\n").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(1));
+    line.clear();
+    told.read_line(&mut line).unwrap();
+    assert_eq!(line, "");
+    assert_eq!(read(&token), before);
+    assert_eq!(test.leftovers(), 0);
+}
+
+fn test_1_docker_from_a_snap_is_refused(test: &Test) {
+    if test.engine != "docker" {
+        return;
+    }
+    let spoil = r#"if [[ "$*" == *DockerRootDir* ]]; then echo /var/snap/docker/common/var-lib-docker; exit; fi"#;
+    let path = test.shim(&format!("{}/shims/snap", test.home), spoil);
+    let end = finish(test.tool().args(["program", "state"]).env("PATH", &path), "");
+    assert!(end.out.contains(r#""kind":"snap""#) && !end.out.contains(r#""engine":"#), "{}", end.out);
+    let end = finish(test.tool().arg("shell").env("PATH", &path), "echo started");
+    assert!(!end.out.contains("started") && end.err.contains("snap"), "{}", end.err);
+}
+
 fn test_1_common_package_sites_work(test: &Test) {
     let end = test.inside(
         "npm view left-pad version; pip download -q --no-deps -d /tmp/pip six && ls /tmp/pip\n\
@@ -415,6 +476,43 @@ fn test_6_everything_else_is_blocked_until_allowed(test: &Test) {
     assert!(test.inside_of(&test.first(), ask).out.contains("403"));
     assert_eq!(test.run(&["block", "example.com"]).code, 0);
     assert!(test.inside(ask).out.contains("403"));
+}
+
+fn test_6_a_new_list_closes_the_package_sites(test: &Test) {
+    let sites = |list: &str| finish(test.tool().args(["program", "sites"]), list);
+    let status = |site: &str| {
+        let ask = format!("curl -s -o /dev/null -m 20 -w '%{{http_connect}}' https://{site}");
+        test.inside(&ask).out
+    };
+    assert_eq!(sites("example.com\n").code, 0);
+    assert_eq!(status("pypi.org"), "403");
+    assert_ne!(status("example.com"), "403");
+    assert_eq!(sites("192.168.1.1\n").code, 1);
+    assert_eq!(sites("*\n").code, 0);
+    assert_ne!(status("pypi.org"), "403");
+    let home = test.inside("curl -s -o /dev/null -m 20 -w '%{http_connect}' https://192.168.1.1").out;
+    assert_eq!(home, "403");
+    let look = test.run(&["program", "look"]).out;
+    assert!(look.contains(r#""sites":["*"]"#) && look.contains(r#"["blocked","192.168.1.1:443","#), "{look}");
+}
+
+fn test_6_a_site_can_be_opened_for_one_session(test: &Test) {
+    let ask = "curl -s -o /dev/null -m 20 -w '%{http_connect} ' https://example.com";
+    let end = thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for(|| test.exists("asked"));
+            assert!(test.run(&["program", "look"]).out.contains(r#""running":true"#));
+            assert_eq!(test.run(&["program", "once", "192.168.1.1"]).code, 1);
+            assert_eq!(test.run(&["program", "once", "example.com"]).code, 0);
+            write(format!("{}/opened", test.project), "");
+        });
+        test.inside(&format!("{ask}; touch asked; until [ -e opened ]; do sleep 0.2; done; {ask}"))
+    });
+    let (before, after) = end.out.trim().split_once(' ').unwrap();
+    assert_eq!(before, "403");
+    assert_ne!(after, "403");
+    assert!(test.inside(ask).out.contains("403"));
+    assert_eq!(test.run(&["program", "once", "example.com"]).code, 1);
 }
 
 fn test_6_ctrl_c_in_the_shell_does_not_end_the_connection(test: &Test) {
@@ -687,6 +785,10 @@ fn main() -> ExitCode {
     let tests = tests![
         test_1_claude_starts_and_the_project_is_writable
         test_1_exit_code_of_claude_comes_through
+        test_1_a_second_session_leaves_the_first_alone
+        test_1_a_page_can_ask_how_things_are
+        test_1_signing_in_works_without_a_terminal
+        test_1_docker_from_a_snap_is_refused
         test_1_common_package_sites_work
         test_2_nothing_else_of_yours_is_visible
         test_2_other_projects_history_is_not_visible
@@ -698,6 +800,8 @@ fn main() -> ExitCode {
         test_4_password_in_git_settings_stops_the_start
         test_5_reporting_stays_off_when_the_project_turns_it_on
         test_6_everything_else_is_blocked_until_allowed
+        test_6_a_new_list_closes_the_package_sites
+        test_6_a_site_can_be_opened_for_one_session
         test_6_ctrl_c_in_the_shell_does_not_end_the_connection
         test_6_no_way_around_the_guard
         test_7_no_administrator_powers

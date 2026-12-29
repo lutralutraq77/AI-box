@@ -1,4 +1,4 @@
 # Only the fast tests: the ones with real containers would take minutes for every deliberate bug.
 additional_cargo_test_args = ["--bins"]
 # These files start containers or programs, so only the container tests in tests/box.rs cover them.
-exclude_globs = ["src/main.rs", "src/engine.rs", "src/session.rs", "src/store.rs", "src/names.rs", "src/sys.rs"]
+exclude_globs = ["src/main.rs", "src/engine.rs", "src/session.rs", "src/store.rs", "src/names.rs", "src/program.rs", "src/sys.rs"]

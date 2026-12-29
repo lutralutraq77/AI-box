@@ -25,35 +25,46 @@ const SYSTEM: [&str; 16] = [
 ];
 const SHARED: [&str; 8] = ["/", "/home", "/media", "/mnt", "/opt", "/srv", "/tmp", "/var"];
 
+/// One word for programs, and a sentence for you.
+pub type Problem = (&'static str, &'static str);
+
 /// Why this folder can't be used, if so. `homes` are all folders that count as your home.
-fn problem(dir: &Path, homes: &[PathBuf]) -> Option<&'static str> {
+fn problem(dir: &Path, homes: &[PathBuf]) -> Option<Problem> {
     for home in homes {
         if home.starts_with(dir) {
-            return Some("This folder holds your whole home folder. Go to one project's folder first: cd <folder>");
+            return Some((
+                "home",
+                "This folder holds your whole home folder. Go to one project's folder first: cd <folder>",
+            ));
         }
         if let Ok(below) = dir.strip_prefix(home) {
             if below.as_os_str().as_bytes().starts_with(b".") {
-                return Some(
+                return Some((
+                    "hidden",
                     "This is a hidden folder in your home, which can hold keys and settings. Use a project's folder.",
-                );
+                ));
             }
             if PERSONAL.iter().any(|name| below == Path::new(name)) {
-                return Some("This folder holds personal files. Make a folder for the project first: mkdir <name>");
+                return Some((
+                    "personal",
+                    "This folder holds personal files. Make a folder for the project first: mkdir <name>",
+                ));
             }
         }
     }
     if SYSTEM.iter().any(|system| dir.starts_with(system)) || dir.starts_with("/var/spool") {
-        return Some("This folder belongs to the system. Go to a project's folder first.");
+        return Some(("system", "This folder belongs to the system. Go to a project's folder first."));
     }
     // Directly in /home is somebody's home folder, and directly in /media a whole drive
     let whole = dir.parent().is_some_and(|parent| parent == Path::new("/home") || parent == Path::new("/media"));
     if whole || SHARED.iter().any(|shared| dir == Path::new(shared)) {
-        return Some("This folder holds much more than one project. Go to the project's own folder first.");
+        return Some(("shared", "This folder holds much more than one project. Go to the project's own folder first."));
     }
     if !can_mount(dir) {
-        return Some(
+        return Some((
+            "letters",
             "This folder's path has a comma, quote, backslash or line break in it, which ai-box can't handle safely.",
-        );
+        ));
     }
     None
 }
@@ -89,17 +100,23 @@ fn short_name(dir: &Path) -> String {
 impl Project {
     /// The current folder, if it is safe to show to Claude.
     pub fn here(names: &Names) -> Result<Project> {
+        match Project::look(names)? {
+            (_, Some((_, problem))) => stop(problem),
+            (project, None) => Ok(project),
+        }
+    }
+
+    /// The same, but it is up to the caller to refuse an unsafe folder.
+    pub fn look(names: &Names) -> Result<(Project, Option<Problem>)> {
         let path = std::env::current_dir().about("Can't open this folder")?.canonicalize()?;
         let homes: Vec<PathBuf> = [Some(names.home.clone()), system_home(names.user)]
             .into_iter()
             .flatten()
             .map(|home| home.canonicalize().unwrap_or(home))
             .collect();
-        if let Some(problem) = problem(&path, &homes) {
-            return stop(problem);
-        }
+        let problem = problem(&path, &homes);
         let id = &sha256::hex(path.as_os_str().as_bytes())[..16];
-        Ok(Project::named(names, id, &short_name(&path), path))
+        Ok((Project::named(names, id, &short_name(&path), path), problem))
     }
 
     /// An empty folder, so that there is nothing to see while you sign in.

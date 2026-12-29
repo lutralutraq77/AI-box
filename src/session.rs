@@ -3,11 +3,12 @@
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,9 +16,13 @@ use crate::engine::{Engine, TempFolder};
 use crate::folder::{Project, check_mount};
 use crate::names::Names;
 use crate::walk::{show, walk};
-use crate::{About, Result, engine, entry, git, say, secrets, sites, stop, sys};
+use crate::{About, Result, Stop, engine, entry, git, json, say, screen, secrets, sites, stop, sys};
 
 const TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+/// The sites that are open for this session only
+const ONCE: &str = "rules/this-session";
+/// The exit code when a file with secrets changed and the box was stopped
+pub const SECRET_CHANGED: u8 = 96;
 const PROXY: &str = "http://127.0.0.1:3128";
 /// Where the program is inside the box
 const PROGRAM: &str = "/usr/local/lib/ai-box/ai-box";
@@ -63,11 +68,56 @@ impl Drop for Session<'_> {
     }
 }
 
-/// Whether this process is a ai-box that is still working.
+/// Whether this process is an ai-box that is still working.
 fn still_running(pid: &str) -> bool {
     let pid = pid.trim();
-    !pid.is_empty()
-        && fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| line.windows(10).any(|part| part == b"ai-box"))
+    let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let program = line.split(|byte| *byte == 0).next().unwrap_or_default();
+    !pid.is_empty() && Path::new(OsStr::from_bytes(program)).file_name() == Some(OsStr::new("ai-box"))
+}
+
+/// The folders of the sessions that work on this project now.
+fn sessions(names: &Names, project: &Project) -> Vec<PathBuf> {
+    let read = |path: PathBuf| fs::read(path).unwrap_or_default();
+    fs::read_dir(&names.data)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().as_bytes().starts_with(b"session."))
+        .map(|entry| entry.path())
+        .filter(|folder| read(folder.join("project")) == project.path.as_os_str().as_bytes())
+        .filter(|folder| still_running(&String::from_utf8_lossy(&read(folder.join("pid")))))
+        .collect()
+}
+
+pub fn is_running(names: &Names, project: &Project) -> bool {
+    !sessions(names, project).is_empty()
+}
+
+/// Opens a site for the sessions that work on this project now, and for no later one.
+pub fn allow_once(names: &Names, project: &Project, site: &str) -> Result<()> {
+    if !sites::is_rule(site) {
+        return stop("Give only the site's name, such as github.com.");
+    }
+    let sessions = sessions(names, project);
+    if sessions.is_empty() {
+        return stop("Claude isn't running in this folder.");
+    }
+    for folder in sessions {
+        let file = fs::OpenOptions::new().append(true).create(true).open(folder.join(ONCE));
+        file.and_then(|mut file| file.write_all(format!("{site}\n").as_bytes())).about("Can't open the site")?;
+    }
+    Ok(())
+}
+
+/// What the guard has written: of the sessions that work now, or else of the last one. Nothing if
+/// there was none.
+pub fn guard_log(names: &Names, project: &Project) -> Option<String> {
+    let sessions = sessions(names, project);
+    if sessions.is_empty() {
+        return fs::read_to_string(log_file(project)).ok();
+    }
+    Some(sessions.iter().filter_map(|folder| fs::read_to_string(folder.join("log/log")).ok()).collect())
 }
 
 /// Removes what an earlier session left when it was cut off, for example by a power cut.
@@ -97,6 +147,7 @@ impl<'a> Session<'a> {
         remove_leftovers(engine, names);
         let folder = TempFolder::new(names, "session")?;
         fs::write(folder.path.join("pid"), std::process::id().to_string()).about("Can't store the session")?;
+        fs::write(folder.path.join("project"), project.path.as_os_str().as_bytes()).about("Can't store the session")?;
         let random = folder.path.extension().unwrap_or_default().to_string_lossy().into_owned();
         let session = Session {
             engine,
@@ -134,7 +185,8 @@ impl<'a> Session<'a> {
         for name in ["net", "log", "rules"] {
             fs::create_dir(folder.join(name)).about(name)?;
         }
-        fs::write(folder.join("rules/always"), sites::ALWAYS).about("Can't store the list of sites")?;
+        let always: String = sites::always(self.project).iter().map(|site| format!("{site}\n")).collect();
+        fs::write(folder.join("rules/always"), always).about("Can't store the list of sites")?;
 
         let mut options = self.options();
         options.add(["-d", "--read-only", "--name", &format!("{}-guard", self.name)]);
@@ -144,6 +196,7 @@ impl<'a> Session<'a> {
         options.mount(&self.project.config, Path::new("/project-rules"), true)?;
         options.add(["--entrypoint", PROGRAM, &self.names.image]);
         options.add(["guard", "/net/guard", "/log/log", "/rules/always", "/project-rules/allowed-sites"]);
+        options.add([format!("/{ONCE}")]);
         let status = self.engine.command(["run"]).args(options.0).stdout(Stdio::null()).status();
         sys::check_signals()?;
         if !status.is_ok_and(|status| status.success()) {
@@ -250,7 +303,11 @@ impl<'a> Session<'a> {
         if let Some(token) = token {
             command.env(TOKEN, token);
         }
-        let mut child = command.spawn().about(&self.engine.name)?;
+        self.watch(command.spawn().about(&self.engine.name)?)
+    }
+
+    /// Waits for the box to end, and stops it when a secret file changes. Returns its exit code.
+    fn watch(&self, mut child: Child) -> Result<u8> {
         let mut looked = Instant::now();
         loop {
             if let Some(status) = child.try_wait()? {
@@ -273,7 +330,8 @@ impl<'a> Session<'a> {
                     say(
                         "Stopped, because a file with secrets was changed or removed on the server, and Claude could have read",
                     );
-                    return stop("the new one. To go on where you were: ai-box --continue");
+                    let text = "the new one. To go on where you were: ai-box --continue".to_string();
+                    return Err(Stop { code: SECRET_CHANGED, text });
                 }
             }
             thread::sleep(Duration::from_millis(50));
@@ -342,12 +400,6 @@ pub fn show_log(project: &Project) -> Result<()> {
     Ok(())
 }
 
-/// Whether this can be a long-lived token from `claude setup-token`.
-fn is_token(text: &str) -> bool {
-    text.strip_prefix("sk-ant-oat")
-        .is_some_and(|rest| rest.len() >= 20 && rest.chars().all(|c| c.is_ascii_alphanumeric() || "_-".contains(c)))
-}
-
 /// Reads a line that stays invisible. A long token may have been copied over several lines.
 fn read_invisible() -> Result<String> {
     let echo = |setting: &str| Command::new("stty").arg(setting).status().about("stty");
@@ -383,34 +435,84 @@ pub fn login(names: &Names, engine: &Engine) -> Result<()> {
     eprint!("\nPaste the long token from above (starts with sk-ant-oat) and press Enter. It stays invisible: ");
     let _ = std::io::stderr().flush();
     let token = read_invisible()?;
-    if !is_token(&token) {
+    if !screen::is_token(&token) {
         return stop("That doesn't look like the token. Try again: ai-box login");
     }
-    fs::create_dir_all(&names.config).about(names.config.display())?;
-    let new = names.config.join("token.new");
-    fs::write(&new, format!("{token}\n"))
-        .and_then(|()| fs::rename(&new, names.token()))
-        .about("Can't store the token")?;
+    store_token(names, &token)?;
     say(format!("Signed in. The token works for a year and is stored in {}", names.token().display()));
     Ok(())
+}
+
+fn store_token(names: &Names, token: &str) -> Result<()> {
+    fs::create_dir_all(&names.config).about(names.config.display())?;
+    let new = names.config.join("token.new");
+    fs::write(&new, format!("{token}\n")).and_then(|()| fs::rename(&new, names.token())).about("Can't store the token")
+}
+
+/// Signs in without a terminal, for a page. It prints the address to open as a line of JSON, reads
+/// the code from its input, and stores the token itself: the page never gets that.
+pub fn login_for_program(names: &Names, engine: &Engine) -> Result<()> {
+    let project = Project::for_sign_in(names)?;
+    let mut session = Session::new(engine, names, &project)?;
+    let options = session.box_options()?;
+    // Claude's program wants a terminal, so it gets one inside the box, wide enough for the address
+    let show = "stty cols 1000 rows 50; exec claude setup-token";
+    let mut command = engine.command(["run", "-i"]);
+    command.args(options.0).args([&names.image, "script", "-qec", show, "/dev/null"]).env_remove(TOKEN);
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let (keys, mut shown) = (child.stdin.take(), child.stdout.take());
+
+    let name = (engine.name.clone(), format!("{}-box", session.name));
+    let end = move || Command::new(&name.0).args(["kill", &name.1]).stderr(Stdio::null()).output();
+    let end_early = end.clone();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let all = Arc::clone(&seen);
+    let reader = thread::spawn(move || {
+        let (mut part, mut told) = ([0; 4096], false);
+        while let Some(size) = shown.as_mut().and_then(|shown| shown.read(&mut part).ok()).filter(|size| *size > 0) {
+            let mut all = all.lock().unwrap();
+            all.extend(&part[..size]);
+            if let Some(link) = screen::link(&all).filter(|_| !told) {
+                println!("{}", json::object(&[("link", json::text(&link))]));
+                told = true;
+            }
+            // Claude's program would wait for another try
+            if screen::refused(&all) {
+                let _ = end_early();
+                break;
+            }
+        }
+    });
+    thread::spawn(move || {
+        let mut code = String::new();
+        let read = std::io::stdin().lock().read_line(&mut code).unwrap_or(0);
+        let code = code.trim();
+        if let Some(mut keys) = keys.filter(|_| read > 0 && screen::is_code(code)) {
+            let _ = keys.write_all(code.as_bytes());
+            // Enter on its own: together with the code it would count as pasted text
+            thread::sleep(Duration::from_millis(500));
+            let _ = keys.write_all(b"\r");
+            // The box ends when nobody holds its input any more
+            thread::sleep(Duration::from_secs(60));
+        }
+        // Nobody waits for the sign-in any more, or it hangs
+        let _ = end();
+    });
+    let ended = session.watch(child);
+    let _ = reader.join();
+    drop(session);
+    engine.ask(["volume", "rm", &project.volume]);
+    ended?;
+    match screen::token(&seen.lock().unwrap()) {
+        Some(token) => store_token(names, &token),
+        None => stop("Claude didn't take that code. Open the page again for a new one."),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tokens() {
-        assert!(is_token(&format!("sk-ant-oat01-{}", "aB3_-".repeat(10))));
-        for text in [
-            "",
-            "sk-ant-oat01-short",
-            "sk-ant-api03-aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "sk-ant-oat01-aaaaaaaaaaaaaaaaaaa$a",
-        ] {
-            assert!(!is_token(text), "{text}");
-        }
-    }
+    use std::os::unix::process::CommandExt;
 
     #[test]
     fn running_processes() {
@@ -421,5 +523,18 @@ mod tests {
         let line = fs::read(format!("/proc/{}/cmdline", std::process::id())).unwrap();
         let here = line.windows(10).any(|part| part == b"ai-box");
         assert_eq!(still_running(&std::process::id().to_string()), here);
+    }
+    #[test]
+    fn a_program_with_our_name_counts_as_running() {
+        let mut other = Command::new("sleep").arg0("/x/ai-box/other").arg("60").spawn().unwrap();
+        let mut ours = Command::new("sleep").arg0("/x/ai-box").arg("60").spawn().unwrap();
+        // Until it has started, it still has the name of this test
+        thread::sleep(Duration::from_millis(300));
+        let (running, not) = (still_running(&ours.id().to_string()), still_running(&other.id().to_string()));
+        for child in [&mut ours, &mut other] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert!(running && !not);
     }
 }
