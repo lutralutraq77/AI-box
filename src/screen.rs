@@ -91,6 +91,7 @@ mod tests {
         assert_eq!(token(shown.as_bytes()).as_deref(), Some(good.as_str()));
         assert_eq!(token(good.as_bytes()).as_deref(), Some(good.as_str()));
         assert_eq!(token(b"OAuth error"), None);
+        assert!(!refused(b"errorOAuth token"));
         // What it says when all went well
         assert!(!refused(format!("Your OAuth token (valid for 1 year):\r\n{good}\r\nerror").as_bytes()));
     }
