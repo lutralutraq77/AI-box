@@ -179,12 +179,42 @@ class BoxTest(unittest.TestCase):
             self.assertEqual(self.read(f"{self.project}/{name}"), text, name)
         self.assertIn(f"{len(secrets)} file(s)", result.stderr)
 
-    def test_4_password_in_git_address_stops_the_start(self):
-        subprocess.run(["git", "init", "-q", self.project], check=True)
-        subprocess.run(["git", "-C", self.project, "remote", "add", "origin", "https://me:pass@example.com/x"], check=True)
-        result = self.inside("echo started")
-        self.assertNotIn("started", result.stdout)
-        self.assertIn("has a password", result.stderr)
+    def test_4_closed_files_stay_closed(self):
+        for name in ("server.pem", "diary"):
+            self.write(f"{self.project}/{name}", MARKER)
+            os.chmod(f"{self.project}/{name}", 0)
+        result = self.inside("chmod 600 server.pem diary; cat server.pem diary; echo end")
+        self.assertEqual(result.stdout, "end\n")
+
+    def test_4_changing_a_secret_during_a_session_stops_it(self):
+        self.write(f"{self.project}/.env", "old")
+
+        def change():
+            end = time.time() + 60
+            while not os.path.exists(f"{self.project}/running") and time.time() < end:
+                time.sleep(0.05)
+            self.write(f"{self.project}/new", MARKER)
+            os.rename(f"{self.project}/new", f"{self.project}/.env")
+
+        threading.Thread(target=change).start()
+        started = time.time()
+        result = self.inside("touch running; sleep 60; echo still-here")
+        self.assertLess(time.time() - started, 40)
+        self.assertNotIn("still-here", result.stdout)
+        self.assertIn("Stopped, because a file with secrets was changed", result.stderr)
+
+    def test_4_password_in_git_settings_stops_the_start(self):
+        subprocess.run(["git", "init", "-q", f"{self.project}/sub"], check=True)
+        config = f"{self.project}/sub/.git/config"
+        plain = self.read(config)
+        for address in ("https://me:pass@example.com/x", "https://ghp_0123@github.com/x", f"https://{'a' * 40}@example.com/x"):
+            with self.subTest(address):
+                self.write(config, f'{plain}[remote "origin"]\n\turl = {address}\n')
+                result = self.inside("echo started")
+                self.assertNotIn("started", result.stdout)
+                self.assertIn("password or token", result.stderr)
+        self.write(config, f'{plain}[remote "origin"]\n\turl = https://me@example.com/x\n')
+        self.assertIn("started", self.inside("echo started").stdout)
 
     # 5. Extra reporting is off
 
@@ -286,9 +316,44 @@ class BoxTest(unittest.TestCase):
         self.assertEqual(self.read(f"{self.project}/.git/config"), config)
         self.assertFalse(os.path.exists(f"{self.project}/.git/hooks/pre-commit"))
         self.assertNotIn("WARNING", result.stderr)
-        sneaky = self.inside("git init -q lib; echo x > lib/.git/hooks/post-checkout")
-        self.assertIn("WARNING", sneaky.stderr)
-        self.assertIn("lib/.git/hooks/post-checkout", sneaky.stderr)
+
+    def test_7_new_git_settings_give_a_warning(self):
+        subprocess.run(["git", "init", "-q", self.project], check=True)
+        self.write(f"{self.project}/module/.git", "gitdir: ../.git/modules/module\n")
+        bare = "mkdir -p {0}/objects {0}/refs; echo 'ref: refs/heads/main' > {0}/HEAD; echo x > {0}/config"
+        for script, named, undo in (
+            ("echo quiet > file; echo x > module/.git", None, None),
+            ("git init -q lib; echo x > lib/.git/hooks/post-checkout", "lib/.git/hooks/post-checkout", None),
+            ("echo ../evil > .git/commondir", ".git/commondir", ".git/commondir"),
+            (bare.format("odd-name"), "odd-name/config", None),
+            (bare.format("linked") + "; echo x > plain; ln -sf ../plain linked/config", "linked/config", "linked/HEAD"),
+            ("echo 'gitdir: x' > odd-name/.git", "odd-name/.git", None),
+        ):
+            with self.subTest(script):
+                errors = self.inside(script).stderr
+                if named:
+                    self.assertIn("WARNING", errors)
+                    self.assertRegex(errors, f"(?m)^  {re.escape(named)}$")
+                else:
+                    self.assertNotIn("WARNING", errors)
+                if undo:
+                    os.remove(f"{self.project}/{undo}")
+
+    def test_7_warning_comes_later_when_a_session_was_cut_off(self):
+        env = {**self.env, "CLAUDE_BOX_TEST": "1"}
+        tool = subprocess.Popen(
+            [self.tool, "shell"], cwd=self.project, env=env, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+        )
+        tool.stdin.write("git init -q lib; touch ready; sleep 60\n")
+        tool.stdin.close()
+        end = time.time() + 60
+        while not os.path.exists(f"{self.project}/ready") and time.time() < end:
+            time.sleep(0.1)
+        tool.kill()
+        tool.wait()
+        self.assertIn("lib/.git/config", self.inside("true").stderr)
+        self.assertNotIn("WARNING", self.inside("true").stderr)
+        self.assertEqual(self.leftovers(), [])
 
     # 8. Fails closed
 

@@ -54,7 +54,7 @@ To get a newer claude-box itself: `git pull` in the folder you cloned, then `bas
 ## What it does
 
 - **Files.** Only the project's folder is in the box. It refuses to start in your home folder, hidden folders, system folders and other places that hold more than one project.
-- **Secrets in the project.** These look empty to Claude: `.env*` and `*.env` files, SSH keys, `.netrc`, `.git-credentials`, `*.p12`, `*.pfx`, `*.kdbx`, and `*.pem`, `*.key` and `.npmrc` files that hold a private key or password. Files ending in `.example`, `.sample` or `.template` stay readable.
+- **Secrets in the project.** These look empty to Claude: `.env*` and `*.env` files, SSH keys, `.netrc`, `.git-credentials`, `*.p12`, `*.pfx`, `*.kdbx`, and `*.pem`, `*.key` and `.npmrc` files that hold a private key or password. Files that are closed to reading are hidden too. Files ending in `.example`, `.sample` or `.template` stay readable.
 - **Network.** The box has no network connection. Its only way out is a guard outside it, which passes on encrypted connections to Claude's own addresses, npm, PyPI and crates.io. Your home network is always blocked, even through an allowed name.
 - **Reporting.** Usage statistics, error reports, surveys and `/feedback` are off, in settings that neither Claude nor a project can change.
 - **Rights.** Claude runs as a normal user without any administrator powers, and can't reach Podman or Docker.
@@ -64,7 +64,9 @@ To get a newer claude-box itself: `git pull` in the folder you cloned, then `bas
 ## Good to know
 
 - **Claude can change and delete everything in the project's folder**, including its git history. Keep a copy elsewhere, such as on GitHub.
-- **Look at Claude's changes before you run them outside the box.** A build file or script that Claude wrote runs with your own rights there. git's own hooks and settings are locked, and you get a warning if new ones appear.
+- **Look at Claude's changes before you run them outside the box.** A build file or script that Claude wrote runs with your own rights there. git's own hooks and settings are locked, and you get a warning if new ones appear or something changed. The warning comes after the session, so read it before you use git there.
+- **Don't edit a secret file while Claude is running in that project.** Saving it takes the cover off, so claude-box stops the session within about a second. `claude-box --continue` picks it up again.
+- **No passwords in git addresses.** If git's settings in the project hold a password or token, claude-box doesn't start and says which file it is.
 - **Push from outside the box.** Your keys aren't in it. Commits made inside carry the name "claude-box".
 - **Secrets it can't recognise stay readable**: a password in a normal file, an old `.env` in the git history, or a secret file you add while Claude is running.
 - **A site you allow can also receive things.** The package sites are allowed from the start, and someone with an account there could be sent data. Allow only what the project needs.
