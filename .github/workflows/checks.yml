@@ -10,7 +10,7 @@ jobs:
       matrix:
         engine: [podman, docker]
     env:
-      CLAUDE_BOX_ENGINE: ${{ matrix.engine }}
+      AI_BOX_ENGINE: ${{ matrix.engine }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable

@@ -19,13 +19,13 @@ RUN npm install -g @anthropic-ai/claude-code@latest \
 RUN (userdel -r node 2>/dev/null || true) \
  && groupadd -o -g "${BOX_GID}" claude \
  && useradd -o -m -u "${BOX_UID}" -g "${BOX_GID}" -s /bin/bash claude \
- && mkdir -p /work /etc/claude-code /run/claude-box
+ && mkdir -p /work /etc/claude-code /run/ai-box
 
 COPY managed-settings.json /etc/claude-code/managed-settings.json
-COPY claude-box /usr/local/lib/claude-box/claude-box
+COPY ai-box /usr/local/lib/ai-box/ai-box
 RUN chmod 0644 /etc/claude-code/managed-settings.json \
- && chmod 0755 /usr/local/lib/claude-box/claude-box
+ && chmod 0755 /usr/local/lib/ai-box/ai-box
 
 USER claude
 WORKDIR /work
-ENTRYPOINT ["tini", "--", "/usr/local/lib/claude-box/claude-box", "entry"]
+ENTRYPOINT ["tini", "--", "/usr/local/lib/ai-box/ai-box", "entry"]

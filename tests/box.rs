@@ -1,6 +1,6 @@
 //! The nine must-haves of docs/brief.md, tried on the real thing: real containers and the real Claude Code.
 //!
-//! Needs Podman or Docker, and the internet. CLAUDE_BOX_ENGINE picks one of the two.
+//! Needs Podman or Docker, and the internet. AI_BOX_ENGINE picks one of the two.
 //! One test: cargo test --test box -- <part of its name>
 //!
 //! These tests share one installed box and run one after another, so they have a main of their own.
@@ -81,20 +81,20 @@ impl Test {
     fn set_up() -> Test {
         let real_home = std::env::var("HOME").unwrap();
         let has_podman = || Command::new("podman").arg("--version").output().is_ok();
-        let engine = std::env::var("CLAUDE_BOX_ENGINE")
+        let engine = std::env::var("AI_BOX_ENGINE")
             .unwrap_or_else(|_| if has_podman() { "podman" } else { "docker" }.to_string());
-        let home = format!("{real_home}/claude-box-test-{}", std::process::id());
+        let home = format!("{real_home}/ai-box-test-{}", std::process::id());
         // Never the one you use yourself
-        let tool = format!("{home}/.local/bin/claude-box");
+        let tool = format!("{home}/.local/bin/ai-box");
         Test { engine, real_home, project: format!("{home}/projects/first"), home, tool }
     }
 
-    /// Installs claude-box and builds the box once, so that no test has to wait for it.
+    /// Installs ai-box and builds the box once, so that no test has to wait for it.
     fn install(&self) {
         fs::create_dir_all(&self.project).unwrap();
         let done = finish(self.command("bash").arg(format!("{SOURCE}/install.sh")), "");
         assert_eq!(done.code, 0, "{}", done.err);
-        write(format!("{}/.config/claude-box/token", self.home), &format!("sk-ant-oat01-{}\n", "a".repeat(60)));
+        write(format!("{}/.config/ai-box/token", self.home), &format!("sk-ant-oat01-{}\n", "a".repeat(60)));
         for file in [MARKER, ".ssh/id_ed25519", "other-project/notes"] {
             write(format!("{}/{file}", self.home), MARKER);
         }
@@ -114,12 +114,12 @@ impl Test {
         if std::env::var_os("XDG_DATA_HOME").is_none() {
             command.env("XDG_DATA_HOME", format!("{}/.local/share", self.real_home));
         }
-        command.env("HOME", &self.home).env("CLAUDE_BOX_TEST", "1").env("CLAUDE_BOX_ENGINE", &self.engine);
+        command.env("HOME", &self.home).env("AI_BOX_TEST", "1").env("AI_BOX_ENGINE", &self.engine);
         command.current_dir(&self.project);
         command
     }
 
-    /// claude-box, which is stopped when it hangs. Building a box takes a few minutes.
+    /// ai-box, which is stopped when it hangs. Building a box takes a few minutes.
     fn tool(&self) -> Command {
         let mut command = self.command("timeout");
         command.args(["--foreground", "900", &self.tool]);
@@ -150,7 +150,7 @@ impl Test {
     }
 
     fn leftovers(&self) -> usize {
-        let owner = format!("label=claude-box.owner=claude-box-test-{}", unsafe { getuid() });
+        let owner = format!("label=ai-box.owner=ai-box-test-{}", unsafe { getuid() });
         self.ask_engine(&["ps", "-aq", "--filter", &owner]).lines().count()
     }
 
@@ -263,7 +263,7 @@ fn test_3_unsafe_folders_are_refused(test: &Test) {
         let end = test.inside_of(folder, "echo started");
         assert_eq!(end.code, 1, "{folder}");
         assert!(!end.out.contains("started"), "{folder}");
-        assert!(end.err.contains("claude-box: Th"), "{folder}: {}", end.err);
+        assert!(end.err.contains("ai-box: Th"), "{folder}: {}", end.err);
     }
 }
 
@@ -549,7 +549,7 @@ fn test_8_does_not_start_with_a_readable_secret(test: &Test) {
 }
 
 fn test_8_does_not_start_without_the_list_of_secrets(test: &Test) {
-    test.assert_not_started("drop '*claude-box/hidden*'", "the list of hidden files is missing");
+    test.assert_not_started("drop '*ai-box/hidden*'", "the list of hidden files is missing");
 }
 
 fn test_8_does_not_start_without_the_guard(test: &Test) {
@@ -640,7 +640,7 @@ fn test_9_lost_connection_leaves_nothing_running(test: &Test) {
     assert!(Command::new("kill").args(["-HUP", &tool.id().to_string()]).status().unwrap().success());
     tool.wait().unwrap();
     assert_eq!(test.leftovers(), 0);
-    for file in fs::read_dir(format!("{}/.local/share/claude-box", test.home)).unwrap() {
+    for file in fs::read_dir(format!("{}/.local/share/ai-box", test.home)).unwrap() {
         assert!(!file.unwrap().file_name().to_string_lossy().starts_with("session"));
     }
 }
@@ -656,12 +656,12 @@ fn test_9_forget_deletes_this_projects_history_only(test: &Test) {
 }
 
 fn test_9_update_builds_a_working_box(test: &Test) {
-    let image = format!("localhost/claude-box:test-u{}", unsafe { getuid() });
+    let image = format!("localhost/ai-box:test-u{}", unsafe { getuid() });
     let number = || test.ask_engine(&["image", "inspect", &image, "--format", "{{.Id}}"]);
     let before = number();
     let end = test.run(&["update"]);
     assert_eq!(end.code, 0, "{}", end.err);
-    let done = end.err.lines().find_map(|line| line.strip_prefix("claude-box: Done: ")).expect("it says it's done");
+    let done = end.err.lines().find_map(|line| line.strip_prefix("ai-box: Done: ")).expect("it says it's done");
     assert!(done.starts_with(|first: char| first.is_ascii_digit()), "{done}");
     assert_ne!(before, number());
 }
@@ -673,9 +673,9 @@ fn test_9_uninstall_leaves_nothing_but_the_project(test: &Test) {
     assert_eq!(test.run(&["uninstall", "--yes"]).code, 0);
     assert_eq!(read(format!("{}/work", test.project)), "mine");
     assert_eq!(test.leftovers(), 0);
-    assert!(!test.ask_engine(&["volume", "ls", "-q"]).contains("claude-box-test-"));
-    assert!(!test.ask_engine(&["images", "--format", "{{.Repository}}:{{.Tag}}"]).contains("claude-box:test-"));
-    let left = finish(Command::new("find").args([&test.home, "-mindepth", "1", "-name", "*claude-box*"]), "");
+    assert!(!test.ask_engine(&["volume", "ls", "-q"]).contains("ai-box-test-"));
+    assert!(!test.ask_engine(&["images", "--format", "{{.Repository}}:{{.Tag}}"]).contains("ai-box:test-"));
+    let left = finish(Command::new("find").args([&test.home, "-mindepth", "1", "-name", "*ai-box*"]), "");
     assert_eq!(left.out, "");
 }
 

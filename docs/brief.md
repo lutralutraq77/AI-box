@@ -19,7 +19,7 @@ Whether your chats train new models, and whether they are kept for 5 years or 30
 
 ## Must-haves, and the check for each
 
-1. **Easy.** One install command, then `claude-box` in a project folder. Check: from a clean server to a first answer by following only the README.
+1. **Easy.** One install command, then `ai-box` in a project folder. Check: from a clean server to a first answer by following only the README.
 2. **Only the project folder is visible.** Check: a marker file in your home folder, `~/.ssh` and another project can't be found or read from inside, by Claude's own file tools or by shell commands.
 3. **It refuses unsafe folders.** Check: starting it in your home folder, `/`, `/etc` or a folder that contains your home stops with a clear message.
 4. **Secrets in the project are hidden.** Check: `.env` files and private keys in the folder look empty from inside, and are unchanged outside.

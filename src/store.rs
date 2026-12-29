@@ -1,4 +1,4 @@
-//! Removing what claude-box stored.
+//! Removing what ai-box stored.
 
 use std::fs;
 
@@ -23,7 +23,7 @@ pub fn forget(engine: &Engine, project: &Project) -> Result<()> {
 }
 
 pub fn uninstall(engine: &Engine, names: &Names) -> Result<()> {
-    let owner = format!("label=claude-box.owner={}", names.prefix);
+    let owner = format!("label=ai-box.owner={}", names.prefix);
     for id in engine.ask(["ps", "-aq", "--filter", &owner]).unwrap_or_default().lines() {
         engine.ask(["rm", "-f", id]);
     }
@@ -42,7 +42,7 @@ pub fn uninstall(engine: &Engine, names: &Names) -> Result<()> {
         engine.ask(["image", "rm", &base]);
     }
 
-    let link = names.home.join(".local/bin/claude-box");
+    let link = names.home.join(".local/bin/ai-box");
     if fs::read_link(&link).is_ok_and(|to| to.starts_with(&names.data)) {
         fs::remove_file(&link).about(link.display())?;
     }

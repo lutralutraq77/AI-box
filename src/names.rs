@@ -23,14 +23,14 @@ impl Names {
             _ => return stop("HOME isn't set, so it isn't clear where your home folder is."),
         };
         let user = sys::user();
-        // The tests set CLAUDE_BOX_TEST, so that they never touch your own boxes
-        let test = if std::env::var_os("CLAUDE_BOX_TEST").is_some() { "test-" } else { "" };
+        // The tests set AI_BOX_TEST, so that they never touch your own boxes
+        let test = if std::env::var_os("AI_BOX_TEST").is_some() { "test-" } else { "" };
         Ok(Names {
-            config: home.join(".config/claude-box"),
-            data: home.join(".local/share/claude-box"),
+            config: home.join(".config/ai-box"),
+            data: home.join(".local/share/ai-box"),
             home,
-            prefix: format!("claude-box-{test}{user}"),
-            image: format!("localhost/claude-box:{test}u{user}"),
+            prefix: format!("ai-box-{test}{user}"),
+            image: format!("localhost/ai-box:{test}u{user}"),
             user,
         })
     }

@@ -9,4 +9,5 @@
 - **Only Rust's standard library.** A tool that guards your files shouldn't bring other people's code along. The price is a few small parts of our own, such as SHA-256, tested with the official examples.
 - **The installer builds it in a container without a network.** So nobody needs Rust on the server, and nobody has to trust a ready-made program.
 - **One finished program without outside parts** (musl, built in), so the same file works on every server and in the box.
-- **A menu, drawn for e-ink** (2026-12-29, the user's choice). Only black on white, no animation, one key press per action, whole pages instead of scrolling, and a number that always means the same thing. The commands stay for scripts.
+- **A menu, drawn for e-ink** (2026-12-29, the user's choice). White on black, with black on white as a setting, no animation, big tiles that fill the terminal, one key press or click per action, whole pages instead of scrolling, and a number that always means the same thing. The commands stay for scripts.
+- **Renamed from claude-box to AI Box** (2026-12-29, the user's wish). The command is `ai-box`. The repository keeps its old address until the user renames it on GitHub.

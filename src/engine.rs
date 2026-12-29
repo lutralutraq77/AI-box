@@ -54,7 +54,7 @@ pub fn find(names: &Names) -> Result<Engine> {
              Make a normal user with: adduser <name>",
         );
     }
-    let choice = std::env::var("CLAUDE_BOX_ENGINE").unwrap_or("podman docker".to_string());
+    let choice = std::env::var("AI_BOX_ENGINE").unwrap_or("podman docker".to_string());
     for name in choice.split_whitespace().filter(|name| installed(name)) {
         let engine = Engine { name: name.to_string() };
         match problem(&engine) {
@@ -84,12 +84,12 @@ impl Engine {
 
     /// The image the box is made from, when it isn't the usual one.
     fn other_base() -> Option<String> {
-        std::env::var("CLAUDE_BOX_BASE").ok().filter(|base| !base.is_empty())
+        std::env::var("AI_BOX_BASE").ok().filter(|base| !base.is_empty())
     }
 
     /// Tells whether a box was built from this very program.
     fn source() -> Result<(Vec<u8>, String)> {
-        let program = fs::read(std::env::current_exe()?).about("Can't read claude-box itself")?;
+        let program = fs::read(std::env::current_exe()?).about("Can't read ai-box itself")?;
         let all = [&program, CONTAINERFILE.as_bytes(), SETTINGS.as_bytes()].concat();
         let id = sha256::hex(&all)[..16].to_string();
         Ok((program, id))
@@ -110,14 +110,14 @@ impl Engine {
         let write = |name: &str, data: &[u8]| fs::write(folder.path.join(name), data).about(name);
         write("Containerfile", CONTAINERFILE.as_bytes())?;
         write("managed-settings.json", SETTINGS.as_bytes())?;
-        write("claude-box", &program)?;
+        write("ai-box", &program)?;
 
         let mut build = self.command(["build", "-t", &names.image, "-f"]);
         build.arg(folder.path.join("Containerfile"));
         for value in [format!("BASE={base}"), format!("BOX_UID={}", names.user), format!("BOX_GID={}", sys::group())] {
             build.args(["--build-arg", &value]);
         }
-        build.args(["--label", &format!("claude-box.source={source}")]);
+        build.args(["--label", &format!("ai-box.source={source}")]);
         if fresh {
             build.arg("--no-cache");
             if other.is_none() {
@@ -131,7 +131,7 @@ impl Engine {
 
     /// Builds the box if there is none, or if it belongs to another version of this program.
     pub fn need_image(&self, names: &Names) -> Result<()> {
-        let label = r#"{{index .Config.Labels "claude-box.source"}}"#;
+        let label = r#"{{index .Config.Labels "ai-box.source"}}"#;
         let have = self.ask(["image", "inspect", &names.image, "--format", label]);
         if have.is_some() && have == Some(Self::source()?.1) {
             return Ok(());
@@ -150,7 +150,7 @@ impl Engine {
         let run = ["run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "claude"];
         match self.ask(run.into_iter().chain([names.image.as_str(), "--version"])) {
             Some(version) => say(format!("Done: {version}")),
-            None => return stop("The new box doesn't work. Try again: claude-box update"),
+            None => return stop("The new box doesn't work. Try again: ai-box update"),
         }
         Ok(())
     }

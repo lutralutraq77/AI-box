@@ -79,13 +79,13 @@ pub fn allow(project: &Project, site: Option<&str>) -> Result<()> {
 
 pub fn block(project: &Project, site: Option<&str>) -> Result<()> {
     let Some(site) = site.map(str::to_ascii_lowercase) else {
-        return stop("Which site? For example: claude-box block github.com");
+        return stop("Which site? For example: ai-box block github.com");
     };
     let path = file(project);
     let mut lines = read_file(&path);
     if !lines.contains(&site) {
         let site = site.escape_debug();
-        return stop(format!("{site} isn't on this project's list. See: claude-box allow"));
+        return stop(format!("{site} isn't on this project's list. See: ai-box allow"));
     }
     lines.retain(|line| *line != site);
     write_file(&path, &lines)?;

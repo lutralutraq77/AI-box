@@ -1,4 +1,4 @@
-//! claude-box: runs Claude Code in a closed container that sees only the folder you start it in.
+//! ai-box: runs Claude Code in a closed container that sees only the folder you start it in.
 //!
 //! One program with three jobs. On your server it is the command. In a container of its own it is
 //! the network guard (`guard`). In Claude's container it checks that the box is closed (`entry`).
@@ -60,23 +60,23 @@ impl<T> About<T> for std::io::Result<T> {
 
 pub fn say(text: impl Display) {
     // Nobody may be listening any more, when the connection to the server is gone
-    let _ = writeln!(std::io::stderr(), "claude-box: {text}");
+    let _ = writeln!(std::io::stderr(), "ai-box: {text}");
 }
 
 const USAGE: &str = "\
-claude-box runs Claude Code in a closed container that sees only the folder you start it in.
+ai-box runs Claude Code in a closed container that sees only the folder you start it in.
 
-  claude-box                  start Claude in this folder
-  claude-box -p \"question\"    anything that starts with - goes to Claude itself
-  claude-box shell            look around in the box yourself
-  claude-box allow [site]     let this project reach a site, such as github.com or *.example.com
+  ai-box                  start Claude in this folder
+  ai-box -p \"question\"    anything that starts with - goes to Claude itself
+  ai-box shell            look around in the box yourself
+  ai-box allow [site]     let this project reach a site, such as github.com or *.example.com
                               (without a site: show the list)
-  claude-box block <site>     take a site off this project's list again
-  claude-box log              the sites this project's last session asked for
-  claude-box login            sign in again
-  claude-box update           get the newest Claude Code
-  claude-box forget           delete Claude's chat history for this project
-  claude-box uninstall        remove claude-box and everything it stored
+  ai-box block <site>     take a site off this project's list again
+  ai-box log              the sites this project's last session asked for
+  ai-box login            sign in again
+  ai-box update           get the newest Claude Code
+  ai-box forget           delete Claude's chat history for this project
+  ai-box uninstall        remove ai-box and everything it stored
 ";
 
 /// Asks for a clear yes before something is deleted.
@@ -126,10 +126,7 @@ fn run(args: Vec<OsString>) -> Result<u8> {
         }
         "uninstall" => {
             let engine = engine::find(&names)?;
-            sure(
-                "Remove claude-box, its sign-in and all of its chat histories? Your projects stay.",
-                second.as_deref(),
-            )?;
+            sure("Remove ai-box, its sign-in and all of its chat histories? Your projects stay.", second.as_deref())?;
             store::uninstall(&engine, &names)?;
         }
         other if other.is_empty() || other.starts_with('-') => {

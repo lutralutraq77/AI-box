@@ -17,7 +17,7 @@ use crate::guard::SELF_TEST;
 use crate::{About, Result, Stop, stop, sys};
 
 /// Where the outside puts things for the inside
-pub const FOLDER: &str = "/run/claude-box";
+pub const FOLDER: &str = "/run/ai-box";
 const ADDRESS: &str = "127.0.0.1:3128";
 const NOT_CLOSED: u8 = 97;
 
@@ -108,7 +108,7 @@ pub fn main(args: &[OsString]) -> Result<u8> {
     let [program, args @ ..] = args else { return stop("entry needs a program to start.") };
     check().map_err(|problem| Stop {
         code: NOT_CLOSED,
-        text: format!("{}\nclaude-box: Claude was not started.", problem.text),
+        text: format!("{}\nai-box: Claude was not started.", problem.text),
     })?;
     // The sign-in comes from outside, so skip Claude's own first-time questions
     let settings = Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".claude.json");
@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn hidden_files() {
-        let folder = std::env::temp_dir().join(format!("claude-box-entry-{}", std::process::id()));
+        let folder = std::env::temp_dir().join(format!("ai-box-entry-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
         let path = |name: &str| folder.join(name).display().to_string();
         fs::write(path("empty"), "").unwrap();

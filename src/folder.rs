@@ -52,7 +52,7 @@ fn problem(dir: &Path, homes: &[PathBuf]) -> Option<&'static str> {
     }
     if !can_mount(dir) {
         return Some(
-            "This folder's path has a comma, quote, backslash or line break in it, which claude-box can't handle safely.",
+            "This folder's path has a comma, quote, backslash or line break in it, which ai-box can't handle safely.",
         );
     }
     None

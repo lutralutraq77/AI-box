@@ -20,7 +20,7 @@ use crate::{About, Result, engine, entry, git, say, secrets, sites, stop, sys};
 const TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 const PROXY: &str = "http://127.0.0.1:3128";
 /// Where the program is inside the box
-const PROGRAM: &str = "/usr/local/lib/claude-box/claude-box";
+const PROGRAM: &str = "/usr/local/lib/ai-box/ai-box";
 
 /// Options for Podman or Docker.
 #[derive(Default)]
@@ -63,18 +63,18 @@ impl Drop for Session<'_> {
     }
 }
 
-/// Whether this process is a claude-box that is still working.
+/// Whether this process is a ai-box that is still working.
 fn still_running(pid: &str) -> bool {
     let pid = pid.trim();
     !pid.is_empty()
-        && fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| line.windows(10).any(|part| part == b"claude-box"))
+        && fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|line| line.windows(10).any(|part| part == b"ai-box"))
 }
 
 /// Removes what an earlier session left when it was cut off, for example by a power cut.
 fn remove_leftovers(engine: &Engine, names: &Names) {
-    let owner = format!("label=claude-box.owner={}", names.prefix);
+    let owner = format!("label=ai-box.owner={}", names.prefix);
     for id in engine.ask(["ps", "-aq", "--filter", &owner]).unwrap_or_default().lines() {
-        let label = r#"{{index .Config.Labels "claude-box.pid"}}"#;
+        let label = r#"{{index .Config.Labels "ai-box.pid"}}"#;
         if !still_running(&engine.ask(["inspect", id, "--format", label]).unwrap_or_default()) {
             engine.ask(["rm", "-f", id]);
         }
@@ -119,8 +119,8 @@ impl<'a> Session<'a> {
         // SELinux would stop the box from reading the project. The other walls stay up.
         options.add(["--security-opt", "label=disable"]);
         options.add(["--user".to_string(), format!("{}:{}", self.names.user, sys::group())]);
-        options.add(["--label".to_string(), format!("claude-box.owner={}", self.names.prefix)]);
-        options.add(["--label".to_string(), format!("claude-box.pid={}", std::process::id())]);
+        options.add(["--label".to_string(), format!("ai-box.owner={}", self.names.prefix)]);
+        options.add(["--label".to_string(), format!("ai-box.pid={}", std::process::id())]);
         if self.engine.is_podman() {
             options.add(["--userns=keep-id", "--http-proxy=false"]);
         } else {
@@ -166,7 +166,7 @@ impl<'a> Session<'a> {
         let project = self.project;
         let folder = &self.folder.path;
         let mut options = self.options();
-        options.add(["--network", "none", "--hostname", "claude-box", "--name", &format!("{}-box", self.name)]);
+        options.add(["--network", "none", "--hostname", "ai-box", "--name", &format!("{}-box", self.name)]);
         options.add(["--mount".to_string(), format!("type=volume,src={},dst=/home/claude", project.volume)]);
         options.mount(&project.path, &project.inside, false)?;
         options.mount(&folder.join("net"), &run.join("net"), true)?;
@@ -183,8 +183,8 @@ impl<'a> Session<'a> {
         }
         options.set("NODE_USE_ENV_PROXY", "1");
         for who in ["AUTHOR", "COMMITTER"] {
-            options.set(&format!("GIT_{who}_NAME"), "claude-box");
-            options.set(&format!("GIT_{who}_EMAIL"), "claude-box@localhost");
+            options.set(&format!("GIT_{who}_NAME"), "ai-box");
+            options.set(&format!("GIT_{who}_EMAIL"), "ai-box@localhost");
         }
         // Only the name: the value is taken from this program's child, so that no list of processes shows it
         options.add(["--env", TOKEN]);
@@ -219,7 +219,7 @@ impl<'a> Session<'a> {
             let hooks = dir.join("hooks");
             if is_link(&hooks) || git::SETTINGS.iter().any(|name| is_link(&dir.join(name))) {
                 return stop(format!(
-                    "git's hooks or settings are links in {}. claude-box can't protect that. \
+                    "git's hooks or settings are links in {}. ai-box can't protect that. \
                      If you didn't make them, delete that folder.",
                     show(&dir)
                 ));
@@ -273,7 +273,7 @@ impl<'a> Session<'a> {
                     say(
                         "Stopped, because a file with secrets was changed or removed on the server, and Claude could have read",
                     );
-                    return stop("the new one. To go on where you were: claude-box --continue");
+                    return stop("the new one. To go on where you were: ai-box --continue");
                 }
             }
             thread::sleep(Duration::from_millis(50));
@@ -315,7 +315,7 @@ pub fn start(names: &Names, project: &Project, program: &str, args: &[OsString])
     if !blocked.is_empty() {
         say("Blocked in this session:");
         blocked.iter().for_each(|line| eprintln!("{line}"));
-        say("To let this project reach a site: claude-box allow <site>");
+        say("To let this project reach a site: ai-box allow <site>");
     }
     // After a lost connection nobody would see the warning, so it is kept for the next start
     sys::check_signals()?;
@@ -367,7 +367,7 @@ fn read_invisible() -> Result<String> {
 
 pub fn login(names: &Names, engine: &Engine) -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        return stop("Signing in needs a terminal. Run: claude-box login");
+        return stop("Signing in needs a terminal. Run: ai-box login");
     }
     {
         let project = Project::for_sign_in(names)?;
@@ -375,7 +375,7 @@ pub fn login(names: &Names, engine: &Engine) -> Result<()> {
         let options = session.box_options()?;
         say("Open the link below on any computer, say yes, and paste the code here.");
         if session.run(options, "claude", &["setup-token".into()], None)? != 0 {
-            return stop("Signing in didn't work. Try again: claude-box login");
+            return stop("Signing in didn't work. Try again: ai-box login");
         }
         drop(session);
         engine.ask(["volume", "rm", &project.volume]);
@@ -384,7 +384,7 @@ pub fn login(names: &Names, engine: &Engine) -> Result<()> {
     let _ = std::io::stderr().flush();
     let token = read_invisible()?;
     if !is_token(&token) {
-        return stop("That doesn't look like the token. Try again: claude-box login");
+        return stop("That doesn't look like the token. Try again: ai-box login");
     }
     fs::create_dir_all(&names.config).about(names.config.display())?;
     let new = names.config.join("token.new");
@@ -417,9 +417,9 @@ mod tests {
         assert!(!still_running(""));
         assert!(!still_running("0"));
         assert!(!still_running("1"));
-        // The test program's name starts with claude_box, but its folder is claude-box
+        // The test program's name starts with ai_box, but its folder is ai-box
         let line = fs::read(format!("/proc/{}/cmdline", std::process::id())).unwrap();
-        let here = line.windows(10).any(|part| part == b"claude-box");
+        let here = line.windows(10).any(|part| part == b"ai-box");
         assert_eq!(still_running(&std::process::id().to_string()), here);
     }
 }

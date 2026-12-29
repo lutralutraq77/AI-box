@@ -157,11 +157,11 @@ impl<I: Internet> Guard<I> {
                         if name != SELF_TEST {
                             self.log("blocked", &name, &reason);
                         }
-                        ("403 Blocked by claude-box", format!("claude-box blocked {name}: {reason}\n"))
+                        ("403 Blocked by ai-box", format!("ai-box blocked {name}: {reason}\n"))
                     }
                     No::Failed(reason) => {
                         self.log("failed", &name, &reason);
-                        ("502 Bad Gateway", format!("claude-box: {reason}\n"))
+                        ("502 Bad Gateway", format!("ai-box: {reason}\n"))
                     }
                 };
                 return write!(writer, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n{text}", text.len());
@@ -376,7 +376,7 @@ mod tests {
         fn new() -> Setup {
             static COUNT: AtomicU32 = AtomicU32::new(0);
             let number = COUNT.fetch_add(1, Ordering::Relaxed);
-            let folder = std::env::temp_dir().join(format!("claude-box-guard-{}-{number}", std::process::id()));
+            let folder = std::env::temp_dir().join(format!("ai-box-guard-{}-{number}", std::process::id()));
             fs::create_dir_all(&folder).unwrap();
             let rules = "good.example\nhome.example\nmixed.example\nmapped.example\nmissing.example\n\
                          down.example\nsecond.example\n*.wide.example\n";

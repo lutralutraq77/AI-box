@@ -12,7 +12,7 @@ impl TestProject {
     pub fn new() -> TestProject {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let number = COUNT.fetch_add(1, Ordering::Relaxed);
-        let top = std::env::temp_dir().join(format!("claude-box-test-{}-{number}", std::process::id()));
+        let top = std::env::temp_dir().join(format!("ai-box-test-{}-{number}", std::process::id()));
         for name in ["project", "data"] {
             fs::create_dir_all(top.join(name)).unwrap();
         }
