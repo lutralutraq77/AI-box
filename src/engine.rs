@@ -22,6 +22,9 @@ fn version(text: &str) -> Option<(u32, u32)> {
     Some((parts.next()??, parts.next()??))
 }
 
+const NOT_AS_ROOT: &str = "Don't run this as root: a program that breaks out would own the server. \
+             Make a normal user with: adduser <name>";
+
 /// Why this one can't be used, if so: one word for programs, and a sentence for you.
 fn problem(engine: &Engine) -> Option<(&'static str, String)> {
     let name = &engine.name;
@@ -72,7 +75,10 @@ fn candidates() -> impl Iterator<Item = (Engine, Option<(&'static str, String)>)
 }
 
 /// The same as `find` for programs. If none works, the reasons: a word and a sentence for each.
-pub fn look() -> std::result::Result<Engine, Vec<(&'static str, String)>> {
+pub fn look(names: &Names) -> std::result::Result<Engine, Vec<(&'static str, String)>> {
+    if names.user == 0 {
+        return Err(vec![("root", NOT_AS_ROOT.to_string())]);
+    }
     let mut problems = Vec::new();
     for (engine, problem) in candidates() {
         match problem {
@@ -85,10 +91,7 @@ pub fn look() -> std::result::Result<Engine, Vec<(&'static str, String)>> {
 
 pub fn find(names: &Names) -> Result<Engine> {
     if names.user == 0 {
-        return stop(
-            "Don't run this as root: a program that breaks out would own the server. \
-             Make a normal user with: adduser <name>",
-        );
+        return stop(NOT_AS_ROOT);
     }
     for (engine, problem) in candidates() {
         match problem {

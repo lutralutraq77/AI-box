@@ -90,6 +90,18 @@ fn sessions(names: &Names, project: &Project) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The sites that this session's guard lets through without asking the project's list.
+fn write_always(session: &Path, project: &Project) -> Result<()> {
+    let always: String = sites::always(project).iter().map(|site| format!("{site}\n")).collect();
+    fs::write(session.join("rules/always"), always).about("Can't store the list of sites")
+}
+
+/// Puts a new list of sites in place, also for the sessions that work on this project now.
+pub fn replace_sites(names: &Names, project: &Project, list: &str) -> Result<()> {
+    sites::replace(project, list)?;
+    sessions(names, project).iter().try_for_each(|session| write_always(session, project))
+}
+
 pub fn is_running(names: &Names, project: &Project) -> bool {
     !sessions(names, project).is_empty()
 }
@@ -185,8 +197,7 @@ impl<'a> Session<'a> {
         for name in ["net", "log", "rules"] {
             fs::create_dir(folder.join(name)).about(name)?;
         }
-        let always: String = sites::always(self.project).iter().map(|site| format!("{site}\n")).collect();
-        fs::write(folder.join("rules/always"), always).about("Can't store the list of sites")?;
+        write_always(folder, self.project)?;
 
         let mut options = self.options();
         options.add(["-d", "--read-only", "--name", &format!("{}-guard", self.name)]);
@@ -378,7 +389,10 @@ pub fn start(names: &Names, project: &Project, program: &str, args: &[OsString])
     // After a lost connection nobody would see the warning, so it is kept for the next start
     sys::check_signals()?;
     git::report(project);
-    git::forget_saved(project);
+    // Another session here still has to compare with it
+    if sessions(names, project).len() < 2 {
+        git::forget_saved(project);
+    }
     result
 }
 
@@ -499,8 +513,9 @@ pub fn login_for_program(names: &Names, engine: &Engine) -> Result<()> {
         let _ = end();
     });
     let ended = session.watch(child);
-    let _ = reader.join();
+    // First the box, because the reader waits for its end
     drop(session);
+    let _ = reader.join();
     engine.ask(["volume", "rm", &project.volume]);
     ended?;
     match screen::token(&seen.lock().unwrap()) {

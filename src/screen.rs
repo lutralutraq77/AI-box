@@ -26,9 +26,13 @@ pub fn link(shown: &[u8]) -> Option<String> {
     })
 }
 
-/// Whether Claude's program says that signing in failed. It writes this word nowhere else.
+/// Whether Claude's program says "OAuth error". Codes for colours and places can stand between the words.
 pub fn refused(shown: &[u8]) -> bool {
-    shown.windows(5).any(|part| part == b"OAuth")
+    let text = String::from_utf8_lossy(shown);
+    text.match_indices("OAuth").any(|(at, word)| {
+        let next: String = text[at + word.len()..].chars().take(24).collect();
+        next.contains("error")
+    })
 }
 
 /// The last token on the screen.
@@ -87,5 +91,7 @@ mod tests {
         assert_eq!(token(shown.as_bytes()).as_deref(), Some(good.as_str()));
         assert_eq!(token(good.as_bytes()).as_deref(), Some(good.as_str()));
         assert_eq!(token(b"OAuth error"), None);
+        // What it says when all went well
+        assert!(!refused(format!("Your OAuth token (valid for 1 year):\r\n{good}\r\nerror").as_bytes()));
     }
 }

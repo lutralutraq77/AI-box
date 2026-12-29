@@ -38,7 +38,7 @@ pub fn run(names: &Names, what: Option<&str>, word: Option<&str>) -> Result<u8> 
         Some("sites") => {
             let mut given = String::new();
             std::io::stdin().take(1 << 20).read_to_string(&mut given)?;
-            sites::replace(&Project::here(names)?, &given)?;
+            session::replace_sites(names, &Project::here(names)?, &given)?;
         }
         Some("once") => session::allow_once(names, &Project::here(names)?, word.unwrap_or_default())?,
         Some("seen") => git::seen(&Project::here(names)?),
@@ -51,7 +51,7 @@ fn state(names: &Names) -> Result<String> {
     let mut fields = vec![("program", VERSION.to_string())];
     let signed_in = std::fs::read_to_string(names.token()).is_ok_and(|token| !token.trim().is_empty());
     fields.push(("signed_in", signed_in.to_string()));
-    let problems = match engine::look() {
+    let problems = match engine::look(names) {
         Ok(engine) => {
             let built = engine.has_image(names)?;
             let version = if built { engine.claude_version(names) } else { None };

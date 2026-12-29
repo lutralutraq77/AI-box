@@ -262,6 +262,13 @@ fn test_1_signing_in_works_without_a_terminal(test: &Test) {
     told.read_line(&mut line).unwrap();
     assert_eq!(line, "");
     assert_eq!(read(&token), before);
+    // Told to stop while it waits for the code
+    let mut child =
+        test.tool().args(["program", "login"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut told = BufReader::new(child.stdout.take().unwrap());
+    told.read_line(&mut line).unwrap();
+    assert!(Command::new("kill").arg(child.id().to_string()).status().unwrap().success());
+    wait_for(|| child.try_wait().unwrap().is_some());
     assert_eq!(test.leftovers(), 0);
 }
 
@@ -494,6 +501,36 @@ fn test_6_a_new_list_closes_the_package_sites(test: &Test) {
     assert_eq!(home, "403");
     let look = test.run(&["program", "look"]).out;
     assert!(look.contains(r#""sites":["*"]"#) && look.contains(r#"["blocked","192.168.1.1:443","#), "{look}");
+}
+
+fn test_6_a_new_list_counts_for_a_running_session(test: &Test) {
+    let ask = "curl -s -o /dev/null -m 20 -w '%{http_connect} ' https://pypi.org";
+    let end = thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for(|| test.exists("asked"));
+            assert_eq!(finish(test.tool().args(["program", "sites"]), "").code, 0);
+            write(format!("{}/closed", test.project), "");
+        });
+        test.inside(&format!("{ask}; touch asked; until [ -e closed ]; do sleep 0.2; done; {ask}"))
+    });
+    let (before, after) = end.out.trim().split_once(' ').unwrap();
+    assert_ne!(before, "403");
+    assert_eq!(after, "403");
+}
+
+fn test_7_git_warnings_work_with_two_sessions(test: &Test) {
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_for(|| test.exists("running"));
+            assert_eq!(test.inside("true").code, 0);
+            write(format!("{}/other-is-over", test.project), "");
+        });
+        test.inside("touch running; until [ -e other-is-over ]; do sleep 0.2; done; git init -q new; echo x > new/.git/hooks/pre-commit")
+    });
+    let look = test.run(&["program", "look"]).out;
+    assert!(look.contains(r#""git_changed":["new/.git"#), "{look}");
+    assert_eq!(test.run(&["program", "seen"]).code, 0);
+    assert!(test.run(&["program", "look"]).out.contains(r#""git_changed":[]"#));
 }
 
 fn test_6_a_site_can_be_opened_for_one_session(test: &Test) {
@@ -801,7 +838,9 @@ fn main() -> ExitCode {
         test_5_reporting_stays_off_when_the_project_turns_it_on
         test_6_everything_else_is_blocked_until_allowed
         test_6_a_new_list_closes_the_package_sites
+        test_6_a_new_list_counts_for_a_running_session
         test_6_a_site_can_be_opened_for_one_session
+        test_7_git_warnings_work_with_two_sessions
         test_6_ctrl_c_in_the_shell_does_not_end_the_connection
         test_6_no_way_around_the_guard
         test_7_no_administrator_powers
