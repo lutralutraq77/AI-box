@@ -13,4 +13,7 @@ jobs:
       CLAUDE_BOX_ENGINE: ${{ matrix.engine }}
     steps:
       - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
       - run: bash scripts/check.sh

@@ -5,7 +5,7 @@ For every AI tool that works on this project. **Read `CLAUDE.md` next**: it hold
 - Work on a new branch, never directly on the main branch. One small feature or fix per branch.
 - Every change comes with a test that would fail without it.
 - Done means `bash scripts/check.sh` passes. Run it yourself, and show the command and its output.
-- Before saying done, also run `bash scripts/test-guard.sh`.
+- Before saying done, also run `bash scripts/test-guard.sh` and `bash scripts/mutation.sh`.
 - If a test, fixture or the check looks wrong, stop. Write it up in `TEST_ISSUES.md` and tell the user. Never edit, skip, delete or weaken a test to make it pass.
 - Ask before adding a dependency, and before editing `scripts/`, `.claude/settings.json`, CI files, test fixtures or golden files.
 - Never force-push, read `.env` files, or add labels to pull requests. The user does the merging.

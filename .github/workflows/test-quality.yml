@@ -17,3 +17,21 @@ jobs:
         with:
           fetch-depth: 0
       - run: bash scripts/test-guard.sh "origin/${{ github.base_ref }}"
+  mutation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+      - name: Mutation test, changed code
+        if: github.event_name == 'pull_request'
+        run: bash scripts/mutation.sh "origin/${{ github.base_ref }}"
+      - name: Mutation test, whole project
+        if: github.event_name != 'pull_request'
+        run: bash scripts/mutation.sh --all

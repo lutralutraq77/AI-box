@@ -35,6 +35,8 @@ The first start downloads and builds the box, which takes a few minutes and abou
 
 If the server doesn't know the command, sign out of the server and in again.
 
+The installer builds claude-box from the code you cloned, in a container without a network. You don't need Rust on the server.
+
 ## Commands
 
 | Type | To |
@@ -77,4 +79,6 @@ To get a newer claude-box itself: `git pull` in the folder you cloned, then `bas
 
 ## Working on it
 
-`bash scripts/check.sh` runs every check. The tests start real containers, but under their own name, so they leave your own boxes alone. [docs/brief.md](docs/brief.md) says what the tool has to do.
+claude-box is written in Rust, with nothing but Rust's own standard library, so there is no other code to trust. One program does everything: on the server it is the command, in a container of its own it is the network guard, and inside the box it checks that the box is closed.
+
+`bash scripts/check.sh` runs every check. It needs Rust and shellcheck. The tests start real containers, but under their own name, so they leave your own boxes alone. [docs/brief.md](docs/brief.md) says what the tool has to do.

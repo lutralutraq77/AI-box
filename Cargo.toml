@@ -1,0 +1,21 @@
+[package]
+name = "claude-box"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Runs Claude Code in a closed container that sees only one project folder"
+repository = "https://github.com/lutralutraq77/claude-box"
+publish = false
+
+# On purpose: only Rust's own standard library. Nothing to download, and nobody else's code to trust.
+[dependencies]
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+
+# Real containers: tests/box.rs has a main of its own
+[[test]]
+name = "box"
+harness = false

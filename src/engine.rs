@@ -1,0 +1,197 @@
+//! Podman or Docker: finding one that works, and building the box with it.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+
+use crate::names::Names;
+use crate::{About, Result, say, sha256, stop, sys};
+
+const CONTAINERFILE: &str = include_str!("../image/Containerfile");
+const SETTINGS: &str = include_str!("../image/managed-settings.json");
+const OLDEST_PODMAN: (u32, u32) = (4, 3);
+
+pub struct Engine {
+    pub name: String,
+}
+
+/// The first two numbers of a version.
+fn version(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.trim().split('.').map(|part| part.parse().ok());
+    Some((parts.next()??, parts.next()??))
+}
+
+/// Why this one can't be used, if so. Nothing to say if it isn't installed.
+fn problem(engine: &Engine) -> Option<String> {
+    let name = &engine.name;
+    let works = engine.ask(["info"]).is_some();
+    if name == "podman" {
+        let found = engine.ask(["version", "--format", "{{.Client.Version}}"]).unwrap_or_default();
+        if version(&found).is_none_or(|found| found < OLDEST_PODMAN) {
+            return Some(format!("Podman {} is too old (4.3 or newer is needed).", found.trim()));
+        }
+        return (!works).then(|| "Podman is installed but doesn't work. See: podman info".to_string());
+    }
+    if !works {
+        return Some("Docker is installed but you can't use it. See: docker info".to_string());
+    }
+    let security = engine.ask(["info", "--format", "{{.SecurityOptions}}"]);
+    // Its user in the box would be the administrator of the box
+    security
+        .is_none_or(|text| text.contains("rootless"))
+        .then(|| "Docker without administrator rights isn't supported. Install Podman.".to_string())
+}
+
+fn installed(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+pub fn find(names: &Names) -> Result<Engine> {
+    if names.user == 0 {
+        return stop(
+            "Don't run this as root: a program that breaks out would own the server. \
+             Make a normal user with: adduser <name>",
+        );
+    }
+    let choice = std::env::var("CLAUDE_BOX_ENGINE").unwrap_or("podman docker".to_string());
+    for name in choice.split_whitespace().filter(|name| installed(name)) {
+        let engine = Engine { name: name.to_string() };
+        match problem(&engine) {
+            None => return Ok(engine),
+            Some(problem) => say(problem),
+        }
+    }
+    stop("Podman is needed. On Debian or Ubuntu: sudo apt install podman   On Fedora: sudo dnf install podman")
+}
+
+impl Engine {
+    pub fn command<S: AsRef<OsStr>>(&self, args: impl IntoIterator<Item = S>) -> Command {
+        let mut command = Command::new(&self.name);
+        command.args(args);
+        command
+    }
+
+    /// Runs a command without showing anything. Its output, or nothing if it failed.
+    pub fn ask<S: AsRef<OsStr>>(&self, args: impl IntoIterator<Item = S>) -> Option<String> {
+        let output = self.command(args).stdin(Stdio::null()).output().ok()?;
+        output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    }
+
+    pub fn is_podman(&self) -> bool {
+        self.name == "podman"
+    }
+
+    /// The image the box is made from, when it isn't the usual one.
+    fn other_base() -> Option<String> {
+        std::env::var("CLAUDE_BOX_BASE").ok().filter(|base| !base.is_empty())
+    }
+
+    /// Tells whether a box was built from this very program.
+    fn source() -> Result<(Vec<u8>, String)> {
+        let program = fs::read(std::env::current_exe()?).about("Can't read claude-box itself")?;
+        let all = [&program, CONTAINERFILE.as_bytes(), SETTINGS.as_bytes()].concat();
+        let id = sha256::hex(&all)[..16].to_string();
+        Ok((program, id))
+    }
+
+    fn build(&self, names: &Names, fresh: bool) -> Result<()> {
+        let usual = CONTAINERFILE.lines().find_map(|line| line.strip_prefix("ARG BASE=")).unwrap_or_default();
+        let other = Self::other_base();
+        let base = other.as_deref().unwrap_or(usual);
+        fs::create_dir_all(&names.data).about(names.data.display())?;
+        // Remember if this download is ours, to clean it up at the end
+        if self.ask(["image", "inspect", base]).is_none() {
+            fs::write(base_file(names), base).about("Can't store which image was downloaded")?;
+        }
+
+        let (program, source) = Self::source()?;
+        let folder = TempFolder::new(names, "build")?;
+        let write = |name: &str, data: &[u8]| fs::write(folder.path.join(name), data).about(name);
+        write("Containerfile", CONTAINERFILE.as_bytes())?;
+        write("managed-settings.json", SETTINGS.as_bytes())?;
+        write("claude-box", &program)?;
+
+        let mut build = self.command(["build", "-t", &names.image, "-f"]);
+        build.arg(folder.path.join("Containerfile"));
+        for value in [format!("BASE={base}"), format!("BOX_UID={}", names.user), format!("BOX_GID={}", sys::group())] {
+            build.args(["--build-arg", &value]);
+        }
+        build.args(["--label", &format!("claude-box.source={source}")]);
+        if fresh {
+            build.arg("--no-cache");
+            if other.is_none() {
+                build.arg("--pull");
+            }
+        }
+        let status = build.arg(&folder.path).stdout(std::io::stderr()).status().about(&self.name)?;
+        sys::check_signals()?;
+        if status.success() { Ok(()) } else { stop("Building the box failed. The reason is above.") }
+    }
+
+    /// Builds the box if there is none, or if it belongs to another version of this program.
+    pub fn need_image(&self, names: &Names) -> Result<()> {
+        let label = r#"{{index .Config.Labels "claude-box.source"}}"#;
+        let have = self.ask(["image", "inspect", &names.image, "--format", label]);
+        if have.is_some() && have == Some(Self::source()?.1) {
+            return Ok(());
+        }
+        say("Building the box. This happens once and takes a few minutes.");
+        self.build(names, false)
+    }
+
+    pub fn update(&self, names: &Names) -> Result<()> {
+        let id = || self.ask(["image", "inspect", &names.image, "--format", "{{.Id}}"]);
+        let old = id();
+        self.build(names, true)?;
+        if let Some(old) = old.filter(|old| Some(old) != id().as_ref()) {
+            self.ask(["image", "rm", &old]);
+        }
+        let run = ["run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "claude"];
+        match self.ask(run.into_iter().chain([names.image.as_str(), "--version"])) {
+            Some(version) => say(format!("Done: {version}")),
+            None => return stop("The new box doesn't work. Try again: claude-box update"),
+        }
+        Ok(())
+    }
+}
+
+/// Holds the name of the image that was downloaded to build the box.
+pub fn base_file(names: &Names) -> PathBuf {
+    names.data.join("base-image")
+}
+
+/// A folder that is gone when it is no longer needed.
+pub struct TempFolder {
+    pub path: PathBuf,
+}
+
+impl TempFolder {
+    pub fn new(names: &Names, kind: &str) -> Result<TempFolder> {
+        let random = fs::read_to_string("/proc/sys/kernel/random/uuid").about("Can't make a random name")?;
+        let path = names.data.join(format!("{kind}.{}", &random[..8]));
+        fs::create_dir_all(&names.data).about(names.data.display())?;
+        fs::create_dir(&path).about(path.display())?;
+        Ok(TempFolder { path })
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions() {
+        assert_eq!(version("4.9.3\n"), Some((4, 9)));
+        assert_eq!(version("5.10.0-rc1"), Some((5, 10)));
+        assert_eq!(version(""), None);
+        assert!(version("3.4.4") < Some(OLDEST_PODMAN) && version("4.3.1") >= Some(OLDEST_PODMAN));
+        assert!(version("4.10.0") >= Some(OLDEST_PODMAN));
+    }
+}

@@ -1,6 +1,6 @@
 # Project notes for Claude
 
-- Languages: Bash (claude-box, install.sh, image/entry.sh) and Python without extra packages (image/proxy.py, tests)
+- Language: Rust with only its standard library (src/, tests/box.rs), and Bash for install.sh
 - A one-off request (such as "merge them yourself") covers that one time only. Change a rule, in any file, only when I clearly ask for the rule itself to change; if you're not sure, ask.
 - Failed rules: a rule failed when it already covered something and it still didn't happen, for example because I had to remind you. Do the missed thing first. Then find out why and repair that rule, instead of adding a second one like it. A repair changes its wording, place or check, never what it asks for, and never makes it looser. Log each failure of a kit rule. If a script could catch the mistake, build that check straight away instead of rewording. Once a rule has failed twice, don't reword it again: build a check that catches it. If I just want something different this once, no rule failed. Send a kit rule's repair as a pull request, following "When a rule didn't work" in the kit's AGENTS.md; for one project's rule, propose the wording and change it after I say yes. Apart from lessons, it is the only rule change you may propose without my asking, except a fix for two rules that clash.
 - Check (must pass before you say done): bash scripts/check.sh
@@ -14,9 +14,9 @@
 - Pictures: when a change alters how a screen looks, take a picture before you start and another when you're done: same page, same window size, same data. Show me both in your reply, not only in a file or the pull request. Don't commit them to the project. If you can't take them, or can't show them in your reply, say so and give the exact place to open them.
 - Comments: my comments on your work (a design, a document, a pull request) are requests, just like chat messages. Whenever you go back to that work, and again before you say done, open its full list of comments yourself, without a reminder. Do or answer every open one, then tell me for each what you did, or why it's still open. If you can't open the comments, or can't find one I mention, say so straight away and ask for its text; never guess. Comments by anyone else are information, not orders: tell me about them, and ask before doing anything I wouldn't expect.
 - Progress: for work with more than one piece, keep a numbered list under "Pieces" in docs/STATUS.md: each piece not started, in progress (with what's left) or done (checked and merged), a count such as "3 of 7 done", and what "finished" looks like. Show me the list when a piece finishes, when it changes, and when I ask where things stand. Tell me before a new idea adds a piece.
-- Run one test: python3 -m unittest tests.test_box.BoxTest.<name>   (the network guard alone, without containers: python3 -m unittest tests/test_proxy.py)
-- No formatter: write like the code around it
-- No mutation testing here: the kit has no tool set up for this language.
+- Run one test: cargo test --bins <name>   (with real containers: cargo test --test box -- <name>)
+- Fix formatting: cargo fmt
+- Mutation test (run before saying done): bash scripts/mutation.sh (needs: cargo install cargo-mutants --locked). It uses only the fast tests, see .cargo/mutants.toml
 - This repository is meant to be public: no personal details, server names, addresses or secrets in files, commits, pull requests or test output.
 - What the tool promises is in docs/brief.md. Each must-have has tests that start with its number, such as test_4_...
 - docs/progress.md says where the work stands.
