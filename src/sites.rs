@@ -10,6 +10,45 @@ use crate::{About, Result, say, stop};
 /// Allowed for every project.
 pub const ALWAYS: &str = include_str!("../image/allowed-sites");
 
+/// Of those, the ones that Claude itself can't do without.
+const CLAUDE: [&str; 3] = ["api.anthropic.com", "claude.ai", "platform.claude.com"];
+
+/// On a project's list: every site. Your home network stays closed.
+pub const EVERY: &str = "*";
+
+/// While this file is there, the project doesn't get the package sites by itself.
+fn own_file(project: &Project) -> PathBuf {
+    project.config.join("own-sites-only")
+}
+
+/// The sites that a project gets without having them on its list.
+pub fn always(project: &Project) -> BTreeSet<String> {
+    let mut sites = read(ALWAYS);
+    if own_file(project).exists() {
+        sites.retain(|site| CLAUDE.contains(&site.as_str()));
+    }
+    sites
+}
+
+/// A name, or `*.` and a name. In small letters.
+pub fn is_rule(site: &str) -> bool {
+    is_name(site.strip_prefix("*.").unwrap_or(site))
+}
+
+/// Puts a whole new list in place of the old one. From then on, only what is on it is open.
+pub fn replace(project: &Project, text: &str) -> Result<()> {
+    let sites = read(text);
+    if let Some(bad) = sites.iter().find(|site| *site != EVERY && !is_rule(site)) {
+        return stop(format!("Not a site's name: {}", bad.escape_debug()));
+    }
+    fs::create_dir_all(&project.config).about("Can't store the list of sites")?;
+    fs::write(own_file(project), "").about("Can't store the list of sites")?;
+    // In one go, because the guard may be reading it
+    let new = project.config.join("allowed-sites.new");
+    write_file(&new, &sites.into_iter().collect::<Vec<_>>())?;
+    fs::rename(new, file(project)).about("Can't store the list of sites")
+}
+
 pub fn file(project: &Project) -> PathBuf {
     project.config.join("allowed-sites")
 }
@@ -40,7 +79,9 @@ pub fn read(text: &str) -> BTreeSet<String> {
 }
 
 pub fn is_allowed(name: &str, rules: &BTreeSet<String>) -> bool {
-    rules.contains(name) || name.match_indices('.').any(|(dot, _)| rules.contains(&format!("*{}", &name[dot..])))
+    rules.contains(EVERY)
+        || rules.contains(name)
+        || name.match_indices('.').any(|(dot, _)| rules.contains(&format!("*{}", &name[dot..])))
 }
 
 fn read_file(path: &Path) -> Vec<String> {
@@ -57,13 +98,13 @@ pub fn allow(project: &Project, site: Option<&str>) -> Result<()> {
     let mut lines = read_file(&path);
     let Some(site) = site else {
         println!("Always allowed:");
-        read(ALWAYS).iter().for_each(|site| println!("  {site}"));
+        always(project).iter().for_each(|site| println!("  {site}"));
         println!("Allowed for this project:");
         lines.iter().for_each(|site| println!("  {site}"));
         return Ok(());
     };
     let site = site.to_ascii_lowercase();
-    if !is_name(site.strip_prefix("*.").unwrap_or(&site)) {
+    if !is_rule(&site) {
         return stop(
             "Give only the site's name, such as github.com or *.example.com. Addresses made of numbers can't be allowed.",
         );
@@ -149,6 +190,33 @@ mod tests {
         let always = read(ALWAYS);
         assert!(always.contains("api.anthropic.com"));
         assert!(always.iter().all(|name| is_name(name)));
+    }
+
+    #[test]
+    fn every_site_is_a_rule_of_its_own() {
+        let rules = read("*\n");
+        assert!(is_allowed("any.example", &rules));
+        assert!(!is_allowed("any.example", &read("*.example.com\n")));
+        assert!(!is_rule(EVERY) && !is_rule("*.com") && is_rule("*.example.com") && is_rule("example.com"));
+    }
+
+    #[test]
+    fn a_new_list_closes_the_package_sites() {
+        let test = TestProject::new();
+        let project = &test.0;
+        assert!(always(project).contains("pypi.org"));
+        for bad in ["example.com\n192.168.1.1", "https://example.com", "*.com", "a b.com"] {
+            assert!(replace(project, bad).is_err(), "{bad}");
+        }
+        assert!(always(project).contains("pypi.org") && !file(project).exists());
+        replace(project, "PyPI.org\n*.example.com\n").unwrap();
+        assert_eq!(always(project), CLAUDE.map(String::from).into());
+        assert_eq!(fs::read_to_string(file(project)).unwrap(), "*.example.com\npypi.org\n");
+        replace(project, "*").unwrap();
+        assert_eq!(fs::read_to_string(file(project)).unwrap(), "*\n");
+        replace(project, "").unwrap();
+        assert_eq!(fs::read_to_string(file(project)).unwrap(), "");
+        assert!(!always(project).contains("pypi.org"));
     }
 
     #[test]

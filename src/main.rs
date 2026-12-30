@@ -8,7 +8,10 @@ mod entry;
 mod folder;
 mod git;
 mod guard;
+mod json;
 mod names;
+mod program;
+mod screen;
 mod secrets;
 mod session;
 mod sha256;
@@ -77,6 +80,7 @@ ai-box runs Claude Code in a closed container that sees only the folder you star
   ai-box update           get the newest Claude Code
   ai-box forget           delete Claude's chat history for this project
   ai-box uninstall        remove ai-box and everything it stored
+  ai-box program          what other programs ask, such as a page that shows your boxes
 ";
 
 /// Asks for a clear yes before something is deleted.
@@ -110,6 +114,7 @@ fn run(args: Vec<OsString>) -> Result<u8> {
     let names = Names::new()?;
     sys::private_files();
     match first.as_str() {
+        "program" => return program::run(&names, second.as_deref(), args.get(2).and_then(|arg| arg.to_str())),
         "shell" => return session::start(&names, &Project::here(&names)?, "bash", &[]),
         "allow" => sites::allow(&Project::here(&names)?, second.as_deref())?,
         "block" => sites::block(&Project::here(&names)?, second.as_deref())?,

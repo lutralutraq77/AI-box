@@ -97,7 +97,24 @@ pub fn report(project: &Project) {
         say("WARNING: git settings or hooks appeared or changed while Claude was running. They can start programs");
         say("when you use git here, outside the box. If it wasn't you, look at these first:");
         names.iter().for_each(|name| eprintln!("  {name}"));
+        let mut all = unseen(project);
+        all.extend(names);
+        let lines: String = all.iter().map(|name| format!("{name}\n")).collect();
+        let _ = fs::write(unseen_file(project), lines);
     }
+}
+
+fn unseen_file(project: &Project) -> PathBuf {
+    project.data.join("git-changed")
+}
+
+/// What `report` named and nobody has said to have looked at. For a page, which shows it later.
+pub fn unseen(project: &Project) -> BTreeSet<String> {
+    fs::read_to_string(unseen_file(project)).unwrap_or_default().lines().map(str::to_string).collect()
+}
+
+pub fn seen(project: &Project) {
+    let _ = fs::remove_file(unseen_file(project));
 }
 
 pub fn forget_saved(project: &Project) {
@@ -239,8 +256,14 @@ mod tests {
         symlink("../elsewhere", test.path(".git/config")).unwrap();
         assert_eq!(changes(project), [".git/config"]);
 
+        assert!(unseen(project).is_empty());
+        report(project);
         forget_saved(project);
         assert!(changes(project).is_empty());
+        report(project);
+        assert_eq!(unseen(project), BTreeSet::from([".git/config".to_string()]));
+        seen(project);
+        assert!(unseen(project).is_empty());
     }
 
     #[test]

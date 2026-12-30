@@ -22,44 +22,81 @@ fn version(text: &str) -> Option<(u32, u32)> {
     Some((parts.next()??, parts.next()??))
 }
 
-/// Why this one can't be used, if so. Nothing to say if it isn't installed.
-fn problem(engine: &Engine) -> Option<String> {
+const NOT_AS_ROOT: &str = "Don't run this as root: a program that breaks out would own the server. \
+             Make a normal user with: adduser <name>";
+
+/// Why this one can't be used, if so: one word for programs, and a sentence for you.
+fn problem(engine: &Engine) -> Option<(&'static str, String)> {
     let name = &engine.name;
     let works = engine.ask(["info"]).is_some();
     if name == "podman" {
         let found = engine.ask(["version", "--format", "{{.Client.Version}}"]).unwrap_or_default();
         if version(&found).is_none_or(|found| found < OLDEST_PODMAN) {
-            return Some(format!("Podman {} is too old (4.3 or newer is needed).", found.trim()));
+            return Some(("old", format!("Podman {} is too old (4.3 or newer is needed).", found.trim())));
         }
-        return (!works).then(|| "Podman is installed but doesn't work. See: podman info".to_string());
+        return (!works).then(|| ("broken", "Podman is installed but doesn't work. See: podman info".to_string()));
     }
     if !works {
-        return Some("Docker is installed but you can't use it. See: docker info".to_string());
+        return Some(("closed", "Docker is installed but you can't use it. See: docker info".to_string()));
+    }
+    if engine.ask(["info", "--format", "{{.DockerRootDir}}"]).is_none_or(|root| is_snap(&root)) {
+        return Some((
+            "snap",
+            "Docker is installed as a snap, which can't open the folders that ai-box needs. Install Podman, or \
+             Docker's ordinary package: https://docs.docker.com/engine/install"
+                .to_string(),
+        ));
     }
     let security = engine.ask(["info", "--format", "{{.SecurityOptions}}"]);
     // Its user in the box would be the administrator of the box
     security
         .is_none_or(|text| text.contains("rootless"))
-        .then(|| "Docker without administrator rights isn't supported. Install Podman.".to_string())
+        .then(|| ("rootless", "Docker without administrator rights isn't supported. Install Podman.".to_string()))
+}
+
+/// Whether Docker keeps its things where a snap has to.
+fn is_snap(root: &str) -> bool {
+    root.starts_with("/var/snap/")
 }
 
 fn installed(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
+/// Every engine that is installed, in the order they are tried, with why it can't be used.
+fn candidates() -> impl Iterator<Item = (Engine, Option<(&'static str, String)>)> {
+    let choice = std::env::var("AI_BOX_ENGINE").unwrap_or("podman docker".to_string());
+    let names: Vec<String> = choice.split_whitespace().filter(|name| installed(name)).map(str::to_string).collect();
+    names.into_iter().map(|name| {
+        let engine = Engine { name };
+        let problem = problem(&engine);
+        (engine, problem)
+    })
+}
+
+/// The same as `find` for programs. If none works, the reasons: a word and a sentence for each.
+pub fn look(names: &Names) -> std::result::Result<Engine, Vec<(&'static str, String)>> {
+    if names.user == 0 {
+        return Err(vec![("root", NOT_AS_ROOT.to_string())]);
+    }
+    let mut problems = Vec::new();
+    for (engine, problem) in candidates() {
+        match problem {
+            None => return Ok(engine),
+            Some(problem) => problems.push(problem),
+        }
+    }
+    Err(problems)
+}
+
 pub fn find(names: &Names) -> Result<Engine> {
     if names.user == 0 {
-        return stop(
-            "Don't run this as root: a program that breaks out would own the server. \
-             Make a normal user with: adduser <name>",
-        );
+        return stop(NOT_AS_ROOT);
     }
-    let choice = std::env::var("AI_BOX_ENGINE").unwrap_or("podman docker".to_string());
-    for name in choice.split_whitespace().filter(|name| installed(name)) {
-        let engine = Engine { name: name.to_string() };
-        match problem(&engine) {
+    for (engine, problem) in candidates() {
+        match problem {
             None => return Ok(engine),
-            Some(problem) => say(problem),
+            Some((_, problem)) => say(problem),
         }
     }
     stop("Podman is needed. On Debian or Ubuntu: sudo apt install podman   On Fedora: sudo dnf install podman")
@@ -129,11 +166,22 @@ impl Engine {
         if status.success() { Ok(()) } else { stop("Building the box failed. The reason is above.") }
     }
 
-    /// Builds the box if there is none, or if it belongs to another version of this program.
-    pub fn need_image(&self, names: &Names) -> Result<()> {
+    /// Whether there is a box, built from this very program.
+    pub fn has_image(&self, names: &Names) -> Result<bool> {
         let label = r#"{{index .Config.Labels "ai-box.source"}}"#;
         let have = self.ask(["image", "inspect", &names.image, "--format", label]);
-        if have.is_some() && have == Some(Self::source()?.1) {
+        Ok(have.is_some() && have == Some(Self::source()?.1))
+    }
+
+    /// Which Claude Code is in the box.
+    pub fn claude_version(&self, names: &Names) -> Option<String> {
+        let run = ["run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "claude"];
+        self.ask(run.into_iter().chain([names.image.as_str(), "--version"]))
+    }
+
+    /// Builds the box if there is none, or if it belongs to another version of this program.
+    pub fn need_image(&self, names: &Names) -> Result<()> {
+        if self.has_image(names)? {
             return Ok(());
         }
         say("Building the box. This happens once and takes a few minutes.");
@@ -147,8 +195,7 @@ impl Engine {
         if let Some(old) = old.filter(|old| Some(old) != id().as_ref()) {
             self.ask(["image", "rm", &old]);
         }
-        let run = ["run", "--rm", "--pull", "never", "--network", "none", "--entrypoint", "claude"];
-        match self.ask(run.into_iter().chain([names.image.as_str(), "--version"])) {
+        match self.claude_version(names) {
             Some(version) => say(format!("Done: {version}")),
             None => return stop("The new box doesn't work. Try again: ai-box update"),
         }
@@ -185,6 +232,12 @@ impl Drop for TempFolder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_from_a_snap() {
+        assert!(is_snap("/var/snap/docker/common/var-lib-docker"));
+        assert!(!is_snap("/var/lib/docker") && !is_snap("/srv/var/snap/docker"));
+    }
 
     #[test]
     fn versions() {
