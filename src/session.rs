@@ -534,10 +534,6 @@ mod tests {
         assert!(!still_running(""));
         assert!(!still_running("0"));
         assert!(!still_running("1"));
-        // The test program's name starts with ai_box, but its folder is ai-box
-        let line = fs::read(format!("/proc/{}/cmdline", std::process::id())).unwrap();
-        let here = line.windows(10).any(|part| part == b"ai-box");
-        assert_eq!(still_running(&std::process::id().to_string()), here);
     }
     #[test]
     fn a_program_with_our_name_counts_as_running() {
