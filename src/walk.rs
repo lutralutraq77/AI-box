@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::fs::{self, FileType};
 use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use crate::{About, Result, stop, sys};
@@ -26,10 +26,17 @@ const MOST_NAMES: usize = 512 << 20;
 /// More than any file that is read whole needs.
 pub const MOST_IN_A_FILE: u64 = 1 << 20;
 
-/// What is in a file, or nothing if it is too large to be what it should be.
+/// Opening a pipe would wait forever otherwise
+const DONT_WAIT: i32 = 0o4000;
+
+/// What is in a file, or nothing if it is too large, or no normal file, and so not what it should be.
 pub fn read_small(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     let mut content = Vec::new();
-    fs::File::open(path)?.take(MOST_IN_A_FILE + 1).read_to_end(&mut content)?;
+    let file = fs::File::options().read(true).custom_flags(DONT_WAIT).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(None);
+    }
+    file.take(MOST_IN_A_FILE + 1).read_to_end(&mut content)?;
     Ok((content.len() as u64 <= MOST_IN_A_FILE).then_some(content))
 }
 
@@ -91,6 +98,15 @@ mod tests {
     use super::*;
     use crate::testing::TestProject;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_pipe_instead_of_a_file_does_not_make_it_wait() {
+        let test = TestProject::new();
+        let pipe = test.path("config");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        assert_eq!(read_small(&pipe).unwrap(), None);
+        assert!(read_small(&test.path("never")).is_err());
+    }
 
     #[test]
     fn finds_everything_but_follows_no_link() {

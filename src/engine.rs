@@ -113,6 +113,15 @@ pub fn look(names: &Names) -> std::result::Result<Engine, Vec<(&'static str, Str
     Err(problems)
 }
 
+/// For what needs no limits, such as removing AI Box: an engine without them will do.
+pub fn find_for_cleaning(names: &Names) -> Result<Engine> {
+    let mut all = candidates();
+    match all.find(|(_, problem)| problem.as_ref().is_none_or(|(kind, _)| *kind == "unlimited")) {
+        Some((engine, _)) if names.user != 0 => Ok(engine),
+        _ => find(names),
+    }
+}
+
 pub fn find(names: &Names) -> Result<Engine> {
     if names.user == 0 {
         return stop(NOT_AS_ROOT);

@@ -888,6 +888,33 @@ fn test_10_the_space_can_become_larger_but_not_smaller(test: &Test) {
     assert!(test.run(&["limits"]).out.contains("Disk space: "));
 }
 
+fn test_10_a_new_project_knows_nothing_of_an_earlier_one(test: &Test) {
+    let make = || finish(test.tool().args(["new", "again"]).current_dir(&test.home), "");
+    let project = format!("{}/projects/again", test.space);
+    for _ in 0..2 {
+        assert_eq!(make().code, 0);
+        assert_eq!(test.inside_of(&project, "cat ~/chat 2>/dev/null; echo old > ~/chat; echo end").out, "end\n");
+        let allowed = finish(test.tool().args(["allow", "example.org"]).current_dir(&project), "").out;
+        assert!(!allowed.contains("already"), "{allowed}");
+        fs::remove_dir(&project).unwrap();
+    }
+    assert!(test.run(&["limits"]).out.contains("forget gone"));
+    let end = test.run(&["forget", "gone", "--yes"]);
+    assert_eq!(end.code, 0, "{}", end.err);
+    assert!(!test.run(&["limits"]).out.contains("forget gone"));
+}
+
+fn test_10_trimming_does_not_give_the_space_back(test: &Test) {
+    let used = || {
+        let disk = format!("/var/lib/ai-box/{}.img", test.space.rsplit('/').next().unwrap());
+        finish(Command::new("sudo").args(["-n", "du", "-B1M", &disk]), "").out
+    };
+    let before = used();
+    // It either says that it can't, or does nothing
+    finish(Command::new("sudo").args(["-n", "fstrim", &test.space]), "");
+    assert_eq!(used(), before);
+}
+
 fn test_10_without_its_disk_nothing_starts(test: &Test) {
     let mount = |what: &str| {
         let unit = finish(Command::new("systemd-escape").args(["--path", "--suffix=mount", &test.space]), "").out;
@@ -1055,6 +1082,8 @@ fn main() -> ExitCode {
         test_10_two_boxes_share_one_memory
         test_10_a_new_project_and_an_old_one_come_into_the_space
         test_10_the_space_can_become_larger_but_not_smaller
+        test_10_a_new_project_knows_nothing_of_an_earlier_one
+        test_10_trimming_does_not_give_the_space_back
         test_10_without_its_disk_nothing_starts
         test_9_lost_connection_leaves_nothing_running
         test_9_forget_deletes_this_projects_history_only

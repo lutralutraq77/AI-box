@@ -62,6 +62,7 @@ The installer builds ai-box from the code you cloned, in a container without a n
 | `ai-box limits 80 12` | give all boxes together 80 GB of disk space and 12 GB of memory |
 | `ai-box update` | get the newest Claude Code |
 | `ai-box forget` | delete Claude's chat history for this project |
+| `ai-box forget gone` | delete it for projects whose folder is gone |
 | `ai-box uninstall` | remove ai-box and everything it stored. Your projects go to `~/ai-box-projects` |
 
 Other programs, such as the AI Box plugin of a dashboard, ask it things with `ai-box program`, which lists what there is. A project whose sites were chosen there gets only those: npm, PyPI and crates.io are closed until they are switched on.

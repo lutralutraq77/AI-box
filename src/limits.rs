@@ -1,18 +1,16 @@
 //! How much of the server the boxes may use together: a part of the disk that is only for them, and
 //! a limit on memory, processes and processor time that Linux keeps for the group they are all in.
 
-use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::names::Names;
 use crate::{About, Result, stop};
 
 pub const GB: u64 = 1 << 30;
 /// Of all boxes together. A box alone gets half.
-const PROCESSES: u32 = 16384;
+pub const PROCESSES: u32 = 16384;
 pub const PROCESSES_IN_A_BOX: u32 = 8192;
 /// More than this in GB is only suggested by nobody but the user.
 const USUAL_SPACE: u64 = 50;
@@ -83,22 +81,12 @@ pub fn suggested(free: u64) -> Option<u64> {
     Some((free / GB / 2).min(USUAL_SPACE)).filter(|size| *size >= SMALLEST_SPACE)
 }
 
-/// What a folder really takes on the disk. What can't be read counts as nothing.
+/// What a folder really takes on the disk. What can't be read counts as nothing. Claude can fill a folder with
+/// millions of files, so this is left to a program that is made for that.
 pub fn size(top: &Path) -> u64 {
-    let (mut all, mut folders, mut seen) = (0, vec![top.to_path_buf()], HashSet::new());
-    while let Some(folder) = folders.pop() {
-        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-            let Ok(data) = entry.metadata() else { continue };
-            if data.is_dir() {
-                folders.push(entry.path());
-            } else if data.nlink() > 1 && !seen.insert(data.ino()) {
-                // One file with several names
-                continue;
-            }
-            all += data.blocks() * 512;
-        }
-    }
-    all
+    let said = Command::new("du").args(["-s", "--block-size=1", "--"]).arg(top).stderr(Stdio::null()).output();
+    let said = said.map(|end| String::from_utf8_lossy(&end.stdout).into_owned()).unwrap_or_default();
+    said.split_whitespace().next().and_then(|size| size.parse().ok()).unwrap_or(0)
 }
 
 /// In words, such as 1.5 GB.
@@ -117,14 +105,22 @@ pub fn in_words(bytes: u64) -> String {
 pub struct Memory(pub u64);
 
 impl Memory {
-    /// Half of what the server has.
+    /// Half of what the server has, or 1 GB if that is less and the server can spare it.
     pub fn usual(server: Memory) -> Memory {
-        Memory((server.0 / 2).max(1024))
+        Memory((server.0 / 2).max(1024).min(Memory::most(server)))
     }
 
-    /// What someone typed, in GB. The server keeps 1 GB for itself.
+    /// The server keeps 1 GB for itself, or half of a small one.
+    fn most(server: Memory) -> u64 {
+        server.0 - (server.0 / 2).min(1024)
+    }
+
+    /// What someone typed, in GB.
     pub fn chosen(text: &str, server: Memory) -> Result<Memory> {
-        let most = server.0.saturating_sub(1024) / 1024;
+        let most = Memory::most(server) / 1024;
+        if most == 0 {
+            return stop("This server is too small to choose how much memory AI Box gets. Leave that number out.");
+        }
         match text.parse::<u64>() {
             Ok(gb) if gb >= 1 && gb <= most => Ok(Memory(gb * 1024)),
             _ => stop(format!("Give the memory in whole GB, from 1 to {most} on this server.")),
@@ -276,7 +272,11 @@ mod tests {
         assert_eq!(read_meminfo("MemFree: 1 kB\n"), None);
         assert!(Memory::of_server().unwrap().0 > 256);
         assert_eq!(Memory::usual(server), Memory(8000));
-        assert_eq!(Memory::usual(Memory(1500)), Memory(1024));
+        let small = [2500, 1970, 960].map(|server| Memory::usual(Memory(server)).0);
+        assert_eq!(small, [1250, 985, 480]);
+        assert_eq!(Memory::usual(Memory(2047)), Memory(1024));
+        let none = Memory::chosen("1", Memory(1970)).unwrap_err();
+        assert!(none.text.contains("Leave that number out"), "{}", none.text);
         assert_eq!(Memory::chosen("1", server).unwrap(), Memory(1024));
         assert_eq!(Memory::chosen("14", server).unwrap(), Memory(14 * 1024));
         for bad in ["0", "15", "-1", "x", "", "1.5"] {
