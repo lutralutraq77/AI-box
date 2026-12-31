@@ -29,7 +29,11 @@ Whether your chats train new models, and whether they are kept for 5 years or 30
 8. **Fails closed.** If the network block or a hidden file can't be set up, Claude doesn't start. Check: break each one on purpose.
 9. **Easy to clean up.** One command each to update, to delete the chat history and to remove everything. Check: nothing is left after removal, and your project is untouched.
 
+10. **It can't use up the server** (added on 2026-12-31, on the user's wish: "I want it to be fully sandboxed"). All boxes together get one part of the disk, and one limit on memory, processes and processor time. Check: filling every folder that a box can write in, and all of its memory, ends inside the limit. Without the limits, Claude doesn't start.
+
 ## What you give up
+
+- Projects have to be in the space of AI Box, not anywhere in your home folder.
 
 - Pushing to GitHub happens outside the box, because your keys aren't in it.
 - Claude's Remote Control may not work, because switching off the reporting also switches off something it needs.

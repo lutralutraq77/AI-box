@@ -108,6 +108,7 @@ fn look(names: &Names) -> Result<String> {
         ("problem", "null".into()),
         ("files", count(&entries).to_string()),
         ("used", store::used(&project).to_string()),
+        ("free", limits::Disk::of(&names.space)?.free.to_string()),
         ("hidden", list(hidden.iter().map(|file| text(&show(project.below(file)))))),
         ("password", password),
         ("always", texts(sites::always(&project))),
