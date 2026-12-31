@@ -11,6 +11,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
@@ -21,6 +22,8 @@ use crate::{About, Result, sites, stop, tls};
 pub const SELF_TEST: &str = "self-test.invalid";
 const TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_HEAD: u64 = 16384;
+/// Or a box could fill the server's disk by asking again and again
+const MAX_LOG: u64 = 1 << 20;
 
 pub fn is_public(address: IpAddr) -> bool {
     match address {
@@ -106,13 +109,17 @@ impl Internet for RealInternet {
 struct Guard<I> {
     rules: Vec<PathBuf>,
     log: PathBuf,
+    log_is_full: AtomicBool,
     internet: I,
 }
 
 impl<I: Internet> Guard<I> {
     fn log(&self, what: &str, name: &str, reason: impl Display) {
-        if let Ok(mut log) = OpenOptions::new().append(true).create(true).open(&self.log) {
+        let Ok(mut log) = OpenOptions::new().append(true).create(true).open(&self.log) else { return };
+        if log.metadata().is_ok_and(|data| data.len() < MAX_LOG) {
             let _ = log.write_all(format!("{what}\t{name}\t{reason}\n").as_bytes());
+        } else if !self.log_is_full.swap(true, Ordering::Relaxed) {
+            let _ = log.write_all(b"full\t-\tthis log is full, so what came later is missing\n");
         }
     }
 
@@ -260,8 +267,12 @@ pub fn main(args: &[OsString]) -> Result<u8> {
     let new = socket.with_extension("new");
     let listener = UnixListener::bind(&new).about("The guard can't listen")?;
     fs::rename(&new, &socket).about("The guard can't listen")?;
-    let guard =
-        Guard { rules: rules.iter().map(PathBuf::from).collect(), log: PathBuf::from(log), internet: RealInternet };
+    let guard = Guard {
+        rules: rules.iter().map(PathBuf::from).collect(),
+        log: PathBuf::from(log),
+        log_is_full: AtomicBool::new(false),
+        internet: RealInternet,
+    };
     guard.log("started", "-", "");
     listen(guard, listener);
     Ok(0)
@@ -273,7 +284,7 @@ mod tests {
     use crate::tls::tests::hello;
     use std::net::TcpListener;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::AtomicU32;
 
     #[test]
     fn only_public_addresses() {
@@ -406,6 +417,7 @@ mod tests {
             let guard = Guard {
                 rules: vec![folder.join("rules"), folder.join("more-rules")],
                 log: folder.join("log"),
+                log_is_full: AtomicBool::new(false),
                 internet: Pretend { site: address, opened: Arc::clone(&opened) },
             };
             let listener = UnixListener::bind(folder.join("guard")).unwrap();
@@ -539,6 +551,20 @@ mod tests {
         assert_eq!(setup.log(), "");
         setup.ask("CONNECT x\tallowed\x1b[0m\rfake.example:443 HTTP/1.1", b"");
         assert_eq!(setup.log(), "blocked\tx?allowed?[0m?fake.example:443\tnot a site name\n");
+    }
+
+    #[test]
+    fn log_stops_growing_and_says_so() {
+        let setup = Setup::new();
+        let before = "x".repeat(MAX_LOG as usize - 1);
+        fs::write(setup.folder.join("log"), &before).unwrap();
+        for _ in 0..3 {
+            assert_eq!(setup.status("other.example"), "403");
+        }
+        let log = setup.log();
+        let added = &log[before.len()..];
+        assert_eq!(added.lines().count(), 2, "{added}");
+        assert!(added.starts_with("blocked\tother.example") && added.contains("\nfull\t-\t"), "{added}");
     }
 
     #[test]

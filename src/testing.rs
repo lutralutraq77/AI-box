@@ -22,7 +22,8 @@ impl TestProject {
             inside: "/work/project".into(),
             config: top.join("config"),
             data: top.join("data"),
-            volume: "none".into(),
+            home: top.join("home"),
+            old_volume: "none".into(),
         };
         TestProject(project, top)
     }

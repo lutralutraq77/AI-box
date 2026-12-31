@@ -6,7 +6,7 @@ use std::process::Command;
 
 use crate::names::Names;
 use crate::walk::show;
-use crate::{About, Result, sha256, stop};
+use crate::{About, Result, limits, sha256, stop};
 
 pub struct Project {
     pub path: PathBuf,
@@ -14,8 +14,10 @@ pub struct Project {
     pub inside: PathBuf,
     pub config: PathBuf,
     pub data: PathBuf,
-    /// The storage with Claude's chat history for this project
-    pub volume: String,
+    /// Claude's home for this project, with its chat history
+    pub home: PathBuf,
+    /// Where Podman or Docker kept that before there was a space for AI Box
+    pub old_volume: String,
 }
 
 const PERSONAL: [&str; 6] = ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos"];
@@ -85,11 +87,37 @@ pub fn check_mount(path: &Path) -> Result<()> {
     ))
 }
 
-/// The home folder that the system has for this user, whatever HOME says.
-fn system_home(user: u32) -> Option<PathBuf> {
+/// The space of AI Box is the only place whose size is limited, so every project has to be in there.
+fn outside(dir: &Path, projects: &Path) -> Option<Problem> {
+    let inside = dir.strip_prefix(projects).is_ok_and(|below| below != Path::new(""));
+    (!inside).then_some((
+        "outside",
+        "This folder isn't in the space of AI Box, so its size can't be limited. To copy it there: ai-box move",
+    ))
+}
+
+/// What the system knows about this user, whatever HOME and USER say: one part of a line in passwd.
+fn passwd(user: u32, part: usize) -> Option<String> {
     let found = Command::new("getent").args(["passwd", &user.to_string()]).output().ok()?;
     let line = String::from_utf8(found.stdout).ok()?;
-    line.trim_end().split(':').nth(5).filter(|home| home.starts_with('/')).map(PathBuf::from)
+    line.trim_end().split(':').nth(part).map(str::to_string)
+}
+
+fn system_home(user: u32) -> Option<PathBuf> {
+    passwd(user, 5).filter(|home| home.starts_with('/')).map(PathBuf::from)
+}
+
+/// The user's name, if it has only plain letters.
+pub fn account(user: u32) -> Option<String> {
+    passwd(user, 0).filter(|name| is_plain(name))
+}
+
+/// A name for a file or folder that every program can handle.
+pub fn is_plain(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 100
+        && !name.starts_with(['.', '-'])
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
 fn short_name(dir: &Path) -> String {
@@ -106,6 +134,14 @@ impl Project {
         }
     }
 
+    /// Also a folder that isn't in the space, as every project was before there was one.
+    pub fn even_outside(names: &Names) -> Result<Project> {
+        match Project::look(names)? {
+            (project, None | Some(("outside" | "limits", _))) => Ok(project),
+            (_, Some((_, problem))) => stop(problem),
+        }
+    }
+
     /// The same, but it is up to the caller to refuse an unsafe folder.
     pub fn look(names: &Names) -> Result<(Project, Option<Problem>)> {
         let path = std::env::current_dir().about("Can't open this folder")?.canonicalize()?;
@@ -114,14 +150,22 @@ impl Project {
             .flatten()
             .map(|home| home.canonicalize().unwrap_or(home))
             .collect();
-        let problem = problem(&path, &homes);
+        let problem = problem(&path, &homes).or_else(|| {
+            let outside = outside(&path, &names.projects())?;
+            Some(if limits::is_set(names) { outside } else { ("limits", limits::NOT_SET) })
+        });
+        Ok((Project::at(names, path), problem))
+    }
+
+    /// The project in a folder that was checked already.
+    pub fn at(names: &Names, path: PathBuf) -> Project {
         let id = &sha256::hex(path.as_os_str().as_bytes())[..16];
-        Ok((Project::named(names, id, &short_name(&path), path), problem))
+        Project::named(names, id, &short_name(&path), path)
     }
 
     /// An empty folder, so that there is nothing to see while you sign in.
     pub fn for_sign_in(names: &Names) -> Result<Project> {
-        let path = names.data.join("sign-in");
+        let path = names.space.join("homes/nothing");
         std::fs::create_dir_all(&path).about(show(&path))?;
         Ok(Project::named(names, "sign-in", "sign-in", path.canonicalize()?))
     }
@@ -132,7 +176,8 @@ impl Project {
             inside: Path::new("/work").join(short),
             config: names.config.join("projects").join(id),
             data: names.data.join("projects").join(id),
-            volume: format!("{}-{id}", names.prefix),
+            home: names.space.join("homes").join(id),
+            old_volume: format!("{}-{id}", names.prefix),
         }
     }
 
@@ -212,6 +257,42 @@ mod tests {
         ] {
             assert_eq!(problem(Path::new(dir), &homes), None, "{dir}");
         }
+    }
+
+    #[test]
+    fn only_what_is_in_the_space_is_a_project() {
+        let projects = Path::new("/srv/ai-box/me/projects");
+        for dir in ["/srv/ai-box/me/projects/app", "/srv/ai-box/me/projects/a/b"] {
+            assert_eq!(outside(Path::new(dir), projects), None, "{dir}");
+        }
+        for dir in [
+            "/home/me/app",
+            "/srv/ai-box/me/projects",
+            "/srv/ai-box/me/homes/x",
+            "/srv/ai-box/me",
+            "/srv/ai-box/other/projects/app",
+            "/srv/ai-box/me/projects2/app",
+        ] {
+            assert_eq!(outside(Path::new(dir), projects).unwrap().0, "outside", "{dir}");
+        }
+    }
+
+    #[test]
+    fn plain_names() {
+        for name in ["app", "my-app_1.2", "A"] {
+            assert!(is_plain(name), "{name}");
+        }
+        for name in ["", ".", "..", ".git", "-rf", "a/b", "a b", "a\\b", "ü", &"a".repeat(101)] {
+            assert!(!is_plain(name), "{name}");
+        }
+        assert!(is_plain(&"a".repeat(100)));
+    }
+
+    #[test]
+    fn the_system_knows_who_this_is() {
+        assert_eq!(account(0).as_deref(), Some("root"));
+        assert_eq!(system_home(0), Some(PathBuf::from("/root")));
+        assert_eq!(account(4_000_000_000), None);
     }
 
     #[test]

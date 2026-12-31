@@ -6,6 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,24 @@ fn hidden_problem(list: &[u8]) -> Option<String> {
     })
 }
 
+/// What the box can write without a limit, in the words of /proc/self/mountinfo and with the number of the
+/// disk that each folder is on.
+fn space_problem(mounts: &str, project: u64, others: &[u64]) -> Option<&'static str> {
+    let root = mounts.lines().rfind(|line| line.split(' ').nth(4) == Some("/"));
+    if !root.and_then(|line| line.split(' ').nth(5)).is_some_and(|how| how.split(',').any(|word| word == "ro")) {
+        return Some("the box could write on the server's own disk.");
+    }
+    if others.iter().any(|disk| *disk != project) {
+        return Some("a folder in the box is not in the space of AI Box.");
+    }
+    None
+}
+
+/// Whether Linux keeps a limit, in the words of a file in /sys/fs/cgroup.
+fn is_limit(shown: &str) -> bool {
+    shown.trim().parse::<u64>().is_ok()
+}
+
 /// Asks the guard for a site that nobody may reach.
 fn guard_says_no() -> io::Result<bool> {
     let mut connection = TcpStream::connect(ADDRESS)?;
@@ -82,6 +101,17 @@ fn check() -> Result<()> {
     }
     if let Some(problem) = rights_problem(sys::user(), &read("/proc/self/status")?) {
         return stop(problem);
+    }
+    let disk = |path: &Path| fs::metadata(path).map(|data| data.dev()).about(path.display());
+    let others = ["/home/claude", "/tmp", "/var/tmp"].map(|path| disk(Path::new(path)));
+    let others = others.into_iter().collect::<Result<Vec<_>>>()?;
+    if let Some(problem) = space_problem(&read("/proc/self/mountinfo")?, disk(Path::new("."))?, &others) {
+        return stop(problem);
+    }
+    for name in ["memory.max", "pids.max"] {
+        if !is_limit(&read(&format!("/sys/fs/cgroup/{name}"))?) {
+            return stop("the box has no limit on memory or processes.");
+        }
     }
     let list = fs::read(Path::new(FOLDER).join("hidden")).about("the list of hidden files is missing")?;
     if let Some(problem) = hidden_problem(&list) {
@@ -171,6 +201,16 @@ mod tests {
         ] {
             assert!(rights_problem(1000, &good.replace(from, to)).is_some(), "{from}");
         }
+    }
+
+    #[test]
+    fn everything_is_written_in_the_space() {
+        let mounts = "1 0 0:46 / / ro,relatime - overlay overlay rw\n2 1 7:0 /tmp /tmp rw - ext4 /dev/loop0 rw\n";
+        assert_eq!(space_problem(mounts, 7, &[7, 7]), None);
+        assert!(space_problem(mounts, 7, &[7, 8]).is_some());
+        assert!(space_problem(&mounts.replace("/ / ro", "/ / rw"), 7, &[7]).is_some());
+        assert!(space_problem("", 7, &[7]).is_some());
+        assert!(is_limit("8192\n") && !is_limit("max\n") && !is_limit(""));
     }
 
     #[test]

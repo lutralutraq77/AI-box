@@ -4,18 +4,19 @@
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io::Read;
+use std::path::Path;
 
 use crate::folder::Project;
 use crate::json::{list, object, text};
 use crate::names::Names;
 use crate::walk::{Entry, show, walk};
-use crate::{Result, engine, git, secrets, session, sites, tools};
+use crate::{Result, engine, git, limits, secrets, session, sites, store, tools};
 
 /// Goes up when an answer changes in a way that old programs don't understand.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 const HELP: &str = "\
-What other programs can ask. All but state, build, tools and login are about the folder they run in.
+What other programs can ask. All but state, build, tools, login and new are about the folder they run in.
 
   ai-box program state         whether the container program works, a box is built, and you are signed in
   ai-box program build         build the box if there is none
@@ -24,6 +25,8 @@ What other programs can ask. All but state, build, tools and login are about the
   ai-box program look          what Claude can see, reach and did in this folder
   ai-box program sites         read a new list of sites, one per line; * is every site
   ai-box program once <site>   open a site for the session that is running
+  ai-box program new <name>    make an empty project and print where it is
+  ai-box program move          copy the project in this folder into the space, and print where it is now
   ai-box program seen          the changes to git's settings were looked at
 ";
 
@@ -43,10 +46,16 @@ pub fn run(names: &Names, what: Option<&str>, word: Option<&str>) -> Result<u8> 
             session::replace_sites(names, &Project::here(names)?, &given)?;
         }
         Some("once") => session::allow_once(names, &Project::here(names)?, word.unwrap_or_default())?,
+        Some("new") => println!("{}", placed(&store::new_project(names, word.unwrap_or_default())?)),
+        Some("move") => println!("{}", placed(&store::move_in(&engine::find(names)?, names)?)),
         Some("seen") => git::seen(&Project::here(names)?),
         _ => print!("{HELP}"),
     }
     Ok(0)
+}
+
+fn placed(path: &Path) -> String {
+    object(&[("path", text(&path.to_string_lossy()))])
 }
 
 fn state(names: &Names) -> Result<String> {
@@ -62,11 +71,20 @@ fn state(names: &Names) -> Result<String> {
             fields.push(("engine", text(&engine.name)));
             fields.push(("built", built.to_string()));
             fields.push(("claude", text(&version)));
-            Vec::new()
+            limits::need_space(names).err().map(|stop| vec![("limits", stop.text)]).unwrap_or_default()
         }
         Err(problems) if problems.is_empty() => vec![("none", "Podman is needed.".to_string())],
         Err(problems) => problems,
     };
+    let (disk, suggested) = store::for_program(names)?;
+    if limits::is_set(names) {
+        let memory = limits::Memory::saved(names).map_or(0, |memory| memory.0 << 20);
+        let numbers = [("total", disk.total), ("free", disk.free), ("memory", memory)];
+        fields.push(("space", object(&numbers.map(|(name, number)| (name, number.to_string())))));
+        fields.push(("projects", text(&names.projects().to_string_lossy())));
+    } else {
+        fields.push(("suggested", suggested.map_or("null".into(), |size| (size / limits::GB).to_string())));
+    }
     fields.push(("problems", list(problems.iter().map(|(kind, words)| problem(kind, words)))));
     Ok(object(&fields))
 }
@@ -91,6 +109,7 @@ fn look(names: &Names) -> Result<String> {
     Ok(object(&[
         ("problem", "null".into()),
         ("files", count(&entries).to_string()),
+        ("used", store::used(&project).to_string()),
         ("hidden", list(hidden.iter().map(|file| text(&show(project.below(file)))))),
         ("password", password),
         ("always", texts(sites::always(&project))),

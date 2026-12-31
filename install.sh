@@ -46,7 +46,12 @@ install -m 0755 "$BUILD/target/release/ai-box" "$TO/ai-box.new"
 mv "$TO/ai-box.new" "$TO/ai-box"
 ln -sf "$TO/ai-box" "$HOME/.local/bin/ai-box"
 
-echo "Installed. Go to a project's folder and type: ai-box"
+if "$TO/ai-box" limits >/dev/null 2>&1; then
+  echo "Installed. Go to a project's folder and type: ai-box"
+else
+  echo "Installed. One step is left:"
+  "$TO/ai-box" limits || true
+fi
 case ":$PATH:" in
   *":$HOME/.local/bin:"*) ;;
   *) echo "First sign out of the server and in again, so that it finds the command. If it still doesn't, type: ~/.local/bin/ai-box" ;;

@@ -48,6 +48,7 @@ The installer builds ai-box from the code you cloned, in a container without a n
 | `ai-box log` | see which sites the last session asked for |
 | `ai-box login` | sign in again |
 | `ai-box update` | get the newest Claude Code |
+| `ai-box tools browser go` | build the box with extra tools (`tools` alone shows what there is, `tools none` takes them out) |
 | `ai-box forget` | delete Claude's chat history for this project |
 | `ai-box uninstall` | remove ai-box and everything it stored |
 
@@ -62,8 +63,20 @@ To get a newer ai-box itself: `git pull` in the folder you cloned, then `bash in
 - **Network.** The box has no network connection. Its only way out is a guard outside it, which passes on encrypted connections to Claude's own addresses, npm, PyPI and crates.io. Your home network is always blocked, even through an allowed name.
 - **Reporting.** Usage statistics, error reports, surveys and `/feedback` are off, in settings that neither Claude nor a project can change.
 - **Rights.** Claude runs as a normal user without any administrator powers, and can't reach Podman or Docker.
-- **History.** Each project has its own chat history, so Claude can't read one project's chats from another.
+- **History.** Each project has its own chat history, so Claude can't read one project's chats from another. It is kept until you delete it with `ai-box forget`.
 - **Safe by default.** Before Claude starts, the box checks that the network is closed and the secrets are hidden. If not, it doesn't start.
+
+## Tools in the box
+
+Always there: Node.js, Python, Rust, a C and C++ compiler, git, ripgrep, jq and curl. What Claude installs with `npm install -g`, `pip install`, `cargo install`, `go install` or `gem install` goes to its own home folder, and is still there in the next session of that project.
+
+Claude can't use `apt`, because that needs administrator powers. You can add more yourself, for all your projects:
+
+```
+ai-box tools browser go imagemagick
+```
+
+There are groups for a browser, C and C++, databases, documents, Go, Java, media, PHP, Ruby and Rust, and any other word is taken as the name of a [Debian package](https://packages.debian.org). The list replaces the one before. The box is built again, which takes a few minutes. If that fails, the box stays as it was. Sessions that run keep the old box.
 
 ## Good to know
 
@@ -74,7 +87,7 @@ To get a newer ai-box itself: `git pull` in the folder you cloned, then `bash in
 - **Push from outside the box.** Your keys aren't in it. Commits made inside carry the name "ai-box".
 - **Secrets it can't recognise stay readable**: a password in a normal file, an old `.env` in the git history, or a secret file you add while Claude is running.
 - **A site you allow can also receive things.** The package sites are allowed from the start, and someone with an account there could be sent data. Allow only what the project needs.
-- **Websites you build** can be tried by Claude inside the box, but you can't open them from outside. Start them outside the box for that.
+- **Websites you build** can be tried by Claude inside the box, and with `ai-box tools browser` it can take pictures of them. You can't open them from outside. Start them outside the box for that.
 - Claude's web search works, because Anthropic does the searching. Opening a page works only for allowed sites.
 - Remote Control and claude.ai connectors don't work in the box.
 - A container shares the server's Linux kernel. Against an unknown hole in Linux itself, only a separate virtual machine helps.
