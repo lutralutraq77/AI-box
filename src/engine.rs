@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use crate::names::Names;
-use crate::{About, Result, say, sha256, stop, sys};
+use crate::{About, Result, say, sha256, stop, sys, tools};
 
 const CONTAINERFILE: &str = include_str!("../image/Containerfile");
 const SETTINGS: &str = include_str!("../image/managed-settings.json");
@@ -125,14 +125,20 @@ impl Engine {
     }
 
     /// Tells whether a box was built from this very program.
-    fn source() -> Result<(Vec<u8>, String)> {
+    fn source(tools: &[String]) -> Result<(Vec<u8>, String)> {
         let program = fs::read(std::env::current_exe()?).about("Can't read ai-box itself")?;
-        let all = [&program, CONTAINERFILE.as_bytes(), SETTINGS.as_bytes()].concat();
+        let about = tools::about(tools);
+        let all = [&program, CONTAINERFILE.as_bytes(), SETTINGS.as_bytes(), about.as_bytes()].concat();
         let id = sha256::hex(&all)[..16].to_string();
         Ok((program, id))
     }
 
-    fn build(&self, names: &Names, fresh: bool) -> Result<()> {
+    /// Builds the box with other tools than the ones that were picked before.
+    pub fn build_with(&self, names: &Names, tools: &[String]) -> Result<()> {
+        self.build(names, tools, false)
+    }
+
+    fn build(&self, names: &Names, tools: &[String], fresh: bool) -> Result<()> {
         let usual = CONTAINERFILE.lines().find_map(|line| line.strip_prefix("ARG BASE=")).unwrap_or_default();
         let other = Self::other_base();
         let base = other.as_deref().unwrap_or(usual);
@@ -142,16 +148,22 @@ impl Engine {
             fs::write(base_file(names), base).about("Can't store which image was downloaded")?;
         }
 
-        let (program, source) = Self::source()?;
+        let (program, source) = Self::source(tools)?;
         let folder = TempFolder::new(names, "build")?;
         let write = |name: &str, data: &[u8]| fs::write(folder.path.join(name), data).about(name);
         write("Containerfile", CONTAINERFILE.as_bytes())?;
         write("managed-settings.json", SETTINGS.as_bytes())?;
+        write("about.md", tools::about(tools).as_bytes())?;
         write("ai-box", &program)?;
 
         let mut build = self.command(["build", "-t", &names.image, "-f"]);
         build.arg(folder.path.join("Containerfile"));
-        for value in [format!("BASE={base}"), format!("BOX_UID={}", names.user), format!("BOX_GID={}", sys::group())] {
+        for value in [
+            format!("BASE={base}"),
+            format!("BOX_UID={}", names.user),
+            format!("BOX_GID={}", sys::group()),
+            format!("TOOLS={}", tools::packages(tools)),
+        ] {
             build.args(["--build-arg", &value]);
         }
         build.args(["--label", &format!("ai-box.source={source}")]);
@@ -166,11 +178,11 @@ impl Engine {
         if status.success() { Ok(()) } else { stop("Building the box failed. The reason is above.") }
     }
 
-    /// Whether there is a box, built from this very program.
+    /// Whether there is a box, built from this very program and with the tools that were picked.
     pub fn has_image(&self, names: &Names) -> Result<bool> {
         let label = r#"{{index .Config.Labels "ai-box.source"}}"#;
         let have = self.ask(["image", "inspect", &names.image, "--format", label]);
-        Ok(have.is_some() && have == Some(Self::source()?.1))
+        Ok(have.is_some() && have == Some(Self::source(&tools::chosen(names))?.1))
     }
 
     /// Which Claude Code is in the box.
@@ -185,13 +197,13 @@ impl Engine {
             return Ok(());
         }
         say("Building the box. This happens once and takes a few minutes.");
-        self.build(names, false)
+        self.build(names, &tools::chosen(names), false)
     }
 
     pub fn update(&self, names: &Names) -> Result<()> {
         let id = || self.ask(["image", "inspect", &names.image, "--format", "{{.Id}}"]);
         let old = id();
-        self.build(names, true)?;
+        self.build(names, &tools::chosen(names), true)?;
         if let Some(old) = old.filter(|old| Some(old) != id().as_ref()) {
             self.ask(["image", "rm", &old]);
         }

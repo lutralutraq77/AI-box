@@ -9,16 +9,17 @@ use crate::folder::Project;
 use crate::json::{list, object, text};
 use crate::names::Names;
 use crate::walk::{Entry, show, walk};
-use crate::{Result, engine, git, secrets, session, sites};
+use crate::{Result, engine, git, secrets, session, sites, tools};
 
 /// Goes up when an answer changes in a way that old programs don't understand.
 const VERSION: u32 = 1;
 
 const HELP: &str = "\
-What other programs can ask. All but state, build and login are about the folder they run in.
+What other programs can ask. All but state, build, tools and login are about the folder they run in.
 
   ai-box program state         whether the container program works, a box is built, and you are signed in
   ai-box program build         build the box if there is none
+  ai-box program tools         the extra tools there are, and the ones that were picked
   ai-box program login         print Claude's address, read the code, and store the sign-in
   ai-box program look          what Claude can see, reach and did in this folder
   ai-box program sites         read a new list of sites, one per line; * is every site
@@ -30,6 +31,7 @@ pub fn run(names: &Names, what: Option<&str>, word: Option<&str>) -> Result<u8> 
     match what {
         Some("state") => println!("{}", state(names)?),
         Some("build") => engine::find(names)?.need_image(names)?,
+        Some("tools") => println!("{}", tools::for_program(names)),
         Some("login") => {
             session::login_for_program(names, &engine::find(names)?)?;
             println!("{}", object(&[("done", "true".into())]));
