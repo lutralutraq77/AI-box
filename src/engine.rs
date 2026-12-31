@@ -25,21 +25,26 @@ fn version(text: &str) -> Option<(u32, u32)> {
 const NOT_AS_ROOT: &str = "Don't run this as root: a program that breaks out would own the server. \
              Make a normal user with: adduser <name>";
 
+/// The same as `problem`, for Podman. It asks for `info` only once: on Debian and Ubuntu, Podman looks up the
+/// package of each of its programs for that, which takes seconds on a slow server.
+fn podman_problem(podman: &Engine) -> Option<(&'static str, String)> {
+    let found = podman.ask(["version", "--format", "{{.Client.Version}}"]).unwrap_or_default();
+    if version(&found).is_none_or(|found| found < OLDEST_PODMAN) {
+        return Some(("old", format!("Podman {} is too old (4.3 or newer is needed).", found.trim())));
+    }
+    let found = "{{.Host.CgroupManager}} {{.Host.CgroupsVersion}} {{.Host.CgroupControllers}}";
+    match podman.ask(["info", "--format", found]) {
+        None => Some(("broken", "Podman is installed but doesn't work. See: podman info".to_string())),
+        Some(found) => (!can_limit(&found)).then(|| no_limits("Podman")),
+    }
+}
+
 /// Why this one can't be used, if so: one word for programs, and a sentence for you.
 fn problem(engine: &Engine) -> Option<(&'static str, String)> {
-    let name = &engine.name;
-    let works = engine.ask(["info"]).is_some();
-    if name == "podman" {
-        let found = engine.ask(["version", "--format", "{{.Client.Version}}"]).unwrap_or_default();
-        if version(&found).is_none_or(|found| found < OLDEST_PODMAN) {
-            return Some(("old", format!("Podman {} is too old (4.3 or newer is needed).", found.trim())));
-        }
-        if !works {
-            return Some(("broken", "Podman is installed but doesn't work. See: podman info".to_string()));
-        }
-        let found = "{{.Host.CgroupManager}} {{.Host.CgroupsVersion}} {{.Host.CgroupControllers}}";
-        return (!can_limit(&engine.ask(["info", "--format", found]).unwrap_or_default())).then(|| no_limits("Podman"));
+    if engine.is_podman() {
+        return podman_problem(engine);
     }
+    let works = engine.ask(["info"]).is_some();
     if !works {
         return Some(("closed", "Docker is installed but you can't use it. See: docker info".to_string()));
     }
@@ -288,6 +293,7 @@ impl Drop for TempFolder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestProject;
 
     #[test]
     fn docker_from_a_snap() {
@@ -301,6 +307,28 @@ mod tests {
         for not in ["", "cgroupfs 2 memory pids", "systemd 1 memory pids", "systemd v2 [cpu]", "systemd v2 [memory]"] {
             assert!(!can_limit(not), "{not}");
         }
+    }
+
+    #[test]
+    fn podman_is_asked_for_its_slow_info_only_once() {
+        let project = TestProject::new();
+        let ask = |version: &str, info: &str| {
+            let script =
+                format!("#!/bin/sh\necho $1 >>\"$0.log\"\n[ $1 = info ] || {{ echo {version}; exit; }}\n{info}\n");
+            project.write("script", &script);
+            project.write("podman.log", "");
+            // Another program puts it there: one that this one still has open for writing can't be started
+            let mut install = Command::new("install");
+            assert!(install.arg(project.path("script")).arg(project.path("podman")).status().unwrap().success());
+            let name = project.path("podman").display().to_string();
+            podman_problem(&Engine { name }).map(|(kind, _)| kind)
+        };
+        assert_eq!(ask("4.9.3", "echo 'systemd v2 [cpu memory pids]'"), None);
+        let asked = fs::read_to_string(project.path("podman.log")).unwrap();
+        assert_eq!(asked.lines().filter(|line| *line == "info").count(), 1, "{asked}");
+        assert_eq!(ask("4.9.3", "echo 'cgroupfs v2 [memory pids]'"), Some("unlimited"));
+        assert_eq!(ask("4.9.3", "exit 1"), Some("broken"));
+        assert_eq!(ask("3.4.4", "exit 1"), Some("old"));
     }
 
     #[test]
