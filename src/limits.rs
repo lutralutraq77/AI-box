@@ -33,12 +33,17 @@ pub fn is_set(names: &Names) -> bool {
     fs::read_to_string("/proc/self/mountinfo").is_ok_and(|mounts| is_mounted(&mounts, &names.space))
 }
 
+/// Whether the space was made once, also when its disk isn't there now.
+pub fn has_space(names: &Names) -> bool {
+    memory_file(names).exists()
+}
+
 /// Stops if there is no limit on what a box can write.
 pub fn need_space(names: &Names) -> Result<()> {
     if is_set(names) {
         return Ok(());
     }
-    if memory_file(names).exists() {
+    if has_space(names) {
         return stop(format!(
             "The disk space of AI Box isn't there: {} should be in {}. To put it back: ai-box limits",
             names.disk.display(),

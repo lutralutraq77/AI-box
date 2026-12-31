@@ -25,7 +25,8 @@ What other programs can ask. All but state, build, login and new are about the f
   ai-box program sites         read a new list of sites, one per line; * is every site
   ai-box program once <site>   open a site for the session that is running
   ai-box program new <name>    make an empty project and print where it is
-  ai-box program move          copy the project in this folder into the space, and print where it is now
+  ai-box program move          copy the project in this folder into the space, and print where it is now. A number
+                               goes behind its name if that is taken there
   ai-box program seen          the changes to git's settings were looked at
 ";
 
@@ -41,12 +42,12 @@ pub fn run(names: &Names, what: Option<&str>, word: Option<&str>) -> Result<u8> 
         Some("sites") => {
             let mut given = String::new();
             std::io::stdin().take(1 << 20).read_to_string(&mut given)?;
-            session::replace_sites(names, &Project::here(names)?, &given)?;
+            session::replace_sites(names, &Project::even_outside(names)?, &given)?;
         }
         Some("once") => session::allow_once(names, &Project::here(names)?, word.unwrap_or_default())?,
         Some("new") => println!("{}", placed(&store::new_project(names, word.unwrap_or_default())?)),
-        Some("move") => println!("{}", placed(&store::move_in(&engine::find(names)?, names)?)),
-        Some("seen") => git::seen(&Project::here(names)?),
+        Some("move") => println!("{}", placed(&store::move_in(&engine::find(names)?, names, true)?)),
+        Some("seen") => git::seen(&Project::even_outside(names)?),
         _ => print!("{HELP}"),
     }
     Ok(0)
@@ -69,7 +70,8 @@ fn state(names: &Names) -> Result<String> {
             fields.push(("engine", text(&engine.name)));
             fields.push(("built", built.to_string()));
             fields.push(("claude", text(&version)));
-            limits::need_space(names).err().map(|stop| vec![("limits", stop.text)]).unwrap_or_default()
+            let kind = if limits::has_space(names) { "unmounted" } else { "limits" };
+            limits::need_space(names).err().map(|stop| vec![(kind, stop.text)]).unwrap_or_default()
         }
         Err(problems) if problems.is_empty() => vec![("none", "Podman is needed.".to_string())],
         Err(problems) => problems,

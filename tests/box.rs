@@ -166,7 +166,8 @@ impl Test {
     }
 
     fn ask_engine(&self, args: &[&str]) -> String {
-        let end = finish(self.command(&self.engine).args(args), "");
+        // The project's own folder may be gone by now
+        let end = finish(self.command(&self.engine).args(args).current_dir("/"), "");
         assert_eq!(end.code, 0, "{}", end.err);
         end.out
     }
@@ -860,8 +861,15 @@ fn test_10_a_new_project_and_an_old_one_come_into_the_space(test: &Test) {
     assert_eq!(fs::read_link(format!("{new}/link")).unwrap(), Path::new("a/code"));
     assert_eq!(test.inside_of(&new, "cat ~/closed/history link .env").out, "chat\nx");
     assert!(finish(test.tool().arg("allow").current_dir(&new), "").out.contains("example.com"));
-    // A second time it would write over the new one
+    // A second time it would write over the new one. A program gets another name instead
     assert_eq!(finish(test.tool().arg("move").current_dir(&old), "").code, 1);
+    let again = finish(test.tool().args(["program", "move"]).current_dir(&old), "");
+    assert_eq!(again.out, format!("{{\"path\":\"{new}-2\"}}\n"), "{}", again.err);
+    // The page can take the old one off its list
+    for word in ["seen", "sites"] {
+        let end = finish(test.tool().args(["program", word]).current_dir(&old), "");
+        assert_eq!(end.code, 0, "{}", end.err);
+    }
     assert_eq!(finish(test.tool().args(["forget", "--yes"]).current_dir(&old), "").code, 0);
     assert!(!test.ask_engine(&["volume", "ls", "-q"]).contains(&volume));
     assert_eq!(test.inside_of(&new, "cat ~/closed/history").out, "chat\n");
@@ -888,9 +896,11 @@ fn test_10_without_its_disk_nothing_starts(test: &Test) {
     mount("stop");
     let end = test.inside_of(&format!("{}/other-project", test.home), "echo started");
     let start = finish(test.tool().args(["program", "new", "nowhere"]).current_dir(&test.home), "");
+    let state = finish(test.tool().args(["program", "state"]).current_dir(&test.home), "").out;
     mount("start");
     assert!(!end.out.contains("started"), "{}", end.err);
     assert!(start.code == 1 && start.err.contains("isn't there"), "{}", start.err);
+    assert!(state.contains(r#""kind":"unmounted""#), "{state}");
     assert!(test.inside("echo started").out.contains("started"));
 }
 

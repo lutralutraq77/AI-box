@@ -132,8 +132,8 @@ fn need_room(folder: &Path, needed: u64) -> Result<()> {
 }
 
 /// Copies the project in the current folder into the space, with its chats and its sites. The old one stays
-/// as it is.
-pub fn move_in(engine: &Engine, names: &Names) -> Result<PathBuf> {
+/// as it is. If its name is taken there, it gets a number behind it when `numbered`, or else nothing happens.
+pub fn move_in(engine: &Engine, names: &Names, numbered: bool) -> Result<PathBuf> {
     limits::need_space(names)?;
     let old = match Project::look(names)? {
         (_, None) => return stop("This project is in the space of AI Box already."),
@@ -144,7 +144,14 @@ pub fn move_in(engine: &Engine, names: &Names) -> Result<PathBuf> {
         return stop("Claude is still running in this folder. Stop it first.");
     }
     let name = old.path.file_name().unwrap_or_default();
-    let path = names.projects().join(name);
+    let mut path = names.projects().join(name);
+    let mut n = 1;
+    while numbered && path.symlink_metadata().is_ok() {
+        n += 1;
+        let mut other = name.to_os_string();
+        other.push(format!("-{n}"));
+        path = names.projects().join(other);
+    }
     if path.symlink_metadata().is_ok() {
         return stop(format!("There is a project with this name already: {}", show(&path)));
     }

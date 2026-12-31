@@ -148,7 +148,7 @@ fn run(args: Vec<OsString>) -> Result<u8> {
             say(format!("Made an empty project. To go there and start: cd {} && ai-box", path.display()));
         }
         "move" => {
-            let path = store::move_in(&engine::find(&names)?, &names)?;
+            let path = store::move_in(&engine::find(&names)?, &names, false)?;
             say(format!("Copied, with its chats. To go on there: cd '{}' && ai-box --continue", path.display()));
             say("The old folder is still here. When the new one works, you can delete it.");
         }
