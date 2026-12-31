@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::io::IsTerminal;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -53,12 +52,53 @@ pub fn set_limits(names: &Names, space: Option<&str>, memory: Option<&str>) -> R
     show_limits(names)
 }
 
-/// Each project in the space, with what it takes together with its chats.
-fn projects(names: &Names) -> Vec<(PathBuf, u64)> {
-    let all = fs::read_dir(names.projects()).into_iter().flatten().flatten().map(|entry| entry.path());
-    let mut all: Vec<_> = all.map(|path| (path.clone(), used(&Project::at(names, path)))).collect();
-    all.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
-    all
+/// Whether the group of all boxes still has the limits that sudo set.
+pub fn limits_hold(names: &Names) -> bool {
+    let shown = Command::new("systemctl").args(["show", &names.slice, "--property=MemoryMax,TasksMax"]).output();
+    let shown = shown.map(|end| String::from_utf8_lossy(&end.stdout).into_owned()).unwrap_or_default();
+    Memory::saved(names).is_some_and(|memory| {
+        [format!("MemoryMax={}", memory.0 << 20), format!("TasksMax={}", limits::PROCESSES)]
+            .iter()
+            .all(|line| shown.lines().any(|one| one == line))
+    })
+}
+
+/// Every project in the space. Says so when it can't see them, because uninstalling relies on this.
+fn projects(names: &Names) -> Result<Vec<PathBuf>> {
+    let folder = names.projects();
+    let all = fs::read_dir(&folder).and_then(|all| all.map(|entry| Ok(entry?.path())).collect());
+    all.about(folder.display())
+}
+
+/// What Claude kept for projects that are gone.
+fn homes_without_project(names: &Names) -> Result<Vec<PathBuf>> {
+    let used: Vec<_> = projects(names)?.into_iter().map(|path| Project::at(names, path).home).collect();
+    let folder = names.space.join("homes");
+    let all: Vec<PathBuf> =
+        fs::read_dir(&folder).and_then(|all| all.map(|entry| Ok(entry?.path())).collect()).about(folder.display())?;
+    // The others are for signing in
+    let of_project = |home: &PathBuf| home.file_name().is_some_and(|name| name.len() == 16);
+    Ok(all.into_iter().filter(|home| of_project(home) && !used.contains(home)).collect())
+}
+
+/// Deletes the chats of projects that are gone.
+pub fn forget_gone(names: &Names) -> Result<()> {
+    limits::need_space(names)?;
+    for home in homes_without_project(names)? {
+        let project = Project::with_home(names, &home);
+        if !session::is_running(names, &project) {
+            clear(&project)?;
+        }
+    }
+    say("Deleted.");
+    Ok(())
+}
+
+/// Removes everything that is known about a project.
+fn clear(project: &Project) -> Result<()> {
+    remove(&project.home)?;
+    remove(&project.config)?;
+    remove(&project.data)
 }
 
 /// What a project takes in the space, with Claude's home for it.
@@ -74,8 +114,18 @@ pub fn show_limits(names: &Names) -> Result<()> {
         println!("Memory: {} for all boxes together", limits::in_words(memory.0 << 20));
     }
     println!("Projects, in {}:", names.projects().display());
-    for (path, size) in projects(names) {
+    let mut all: Vec<_> =
+        projects(names)?.into_iter().map(|path| (used(&Project::at(names, path.clone())), path)).collect();
+    all.sort_by(|one, other| other.cmp(one));
+    for (size, path) in all {
         println!("  {:>7}  {}", limits::in_words(size), show(path.strip_prefix(names.projects()).unwrap_or(&path)));
+    }
+    let gone: u64 = homes_without_project(names)?.iter().map(|home| limits::size(home)).sum();
+    if gone > 0 {
+        println!(
+            "  {:>7}  chats of projects that are gone. To delete them: ai-box forget gone",
+            limits::in_words(gone)
+        );
     }
     println!("More for all of AI Box: ai-box limits <GB of disk space> <GB of memory>");
     Ok(())
@@ -107,8 +157,17 @@ pub fn new_project(names: &Names, name: &str) -> Result<PathBuf> {
     if path.exists() {
         return stop(format!("There is a project with this name already: {}", path.display()));
     }
+    forget_earlier(names, &Project::at(names, path.clone()))?;
     fs::create_dir(&path).about(path.display())?;
     Ok(path)
+}
+
+/// A new project must not get the chats and the open sites of an earlier one with the same name.
+fn forget_earlier(names: &Names, project: &Project) -> Result<()> {
+    if session::is_running(names, project) {
+        return stop("Claude is still running in an earlier project with this name. Stop it first.");
+    }
+    clear(project)
 }
 
 /// Copies a folder with everything in it, also what is hidden, and keeps links as they are.
@@ -157,6 +216,7 @@ pub fn move_in(engine: &Engine, names: &Names, numbered: bool) -> Result<PathBuf
     }
     need_room(&names.space, limits::size(&old.path))?;
     let new = Project::at(names, path);
+    forget_earlier(names, &new)?;
 
     // Under another name until everything is there, so that half a copy never looks like a project
     let half = names.space.join("tmp").join(format!("move-{}", std::process::id()));
@@ -166,11 +226,10 @@ pub fn move_in(engine: &Engine, names: &Names, numbered: bool) -> Result<PathBuf
         fs::create_dir(half.join("home")).about("Can't write in the space of AI Box")?;
         copy_old_home(engine, names, &old, &half.join("home"))?;
         for (from, to) in [(&old.config, &new.config), (&old.data, &new.data)] {
-            if from.exists() && !to.exists() {
+            if from.exists() {
                 copy(from, to)?;
             }
         }
-        remove(&new.home)?;
         fs::rename(half.join("home"), &new.home).about("Can't put the chats in place")?;
         fs::rename(half.join("project"), &new.path).about("Can't put the project in place")
     });
@@ -198,31 +257,20 @@ fn copy_old_home(engine: &Engine, names: &Names, old: &Project, to: &Path) -> Re
 }
 
 /// Opens everything in a folder for its owner. Programs in the box can close their files and folders, and
-/// then nobody could copy or delete them.
-fn open_up(path: &Path) -> Result<()> {
-    let mut all = vec![path.to_path_buf()];
-    while let Some(path) = all.pop() {
-        let Ok(data) = fs::symlink_metadata(&path) else { continue };
-        let mode = data.permissions().mode();
-        let needed = if data.is_dir() { 0o700 } else { 0o400 };
-        if (data.is_dir() || data.is_file()) && mode & needed != needed {
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode | needed)).about(show(&path))?;
-        }
-        if data.is_dir() {
-            all.extend(fs::read_dir(&path).about(show(&path))?.flatten().map(|entry| entry.path()));
-        }
+/// then nobody could copy or delete them. They can also make millions, and folders as deep as they like, so
+/// this and `remove` leave the walk to programs that are made for that.
+fn open_up(path: &Path, how: &str) {
+    if fs::symlink_metadata(path).is_ok_and(|data| data.is_dir()) {
+        // What stays closed shows when it is used
+        let _ = Command::new("chmod").args(["-R", how, "--"]).arg(path).stderr(Stdio::null()).status();
     }
-    Ok(())
 }
 
 /// Deletes a file or folder that Claude could write in.
 pub fn remove(path: &Path) -> Result<()> {
-    open_up(path)?;
-    match fs::symlink_metadata(path) {
-        Err(_) => Ok(()),
-        Ok(data) if data.is_dir() => fs::remove_dir_all(path).about(show(path)),
-        Ok(_) => fs::remove_file(path).about(show(path)),
-    }
+    open_up(path, "u+rwX");
+    let status = Command::new("rm").args(["-rf", "--"]).arg(path).status().about("rm")?;
+    if status.success() { Ok(()) } else { stop(format!("Couldn't delete {}. The reason is above.", show(path))) }
 }
 
 /// Deletes Claude's chat history for one project.
@@ -233,9 +281,7 @@ pub fn forget(engine: &Engine, names: &Names, project: &Project) -> Result<()> {
         return stop("Is Claude still running in this folder? Stop it first.");
     }
     remove(&project.home)?;
-    if project.data.exists() {
-        fs::remove_dir_all(&project.data).about(project.data.display())?;
-    }
+    remove(&project.data)?;
     say(
         "Deleted. Anthropic's own copy follows your privacy settings: https://claude.ai/settings/data-privacy-controls",
     );
@@ -244,19 +290,19 @@ pub fn forget(engine: &Engine, names: &Names, project: &Project) -> Result<()> {
 
 /// Copies every project out of the space, because the space goes away. Says where they are now.
 fn bring_out(names: &Names) -> Result<Option<PathBuf>> {
-    let all = projects(names);
+    let all = projects(names)?;
     if all.is_empty() {
         return Ok(None);
     }
-    need_room(&names.home, all.iter().map(|(path, _)| limits::size(path)).sum())?;
+    need_room(&names.home, all.iter().map(|path| limits::size(path)).sum())?;
     let free = |to: &PathBuf| to.symlink_metadata().is_err();
     let to =
         (1..).map(|n| names.home.join(if n == 1 { "ai-box-projects".into() } else { format!("ai-box-projects-{n}") }));
     let to = to.into_iter().find(free).unwrap_or_default();
     say(format!("Copying your projects to {}", to.display()));
     fs::create_dir(&to).about(to.display())?;
-    for (path, _) in all {
-        open_up(&path)?;
+    for path in all {
+        open_up(&path, "u+rX");
         copy(&path, &to)?;
     }
     Ok(Some(to))
@@ -336,6 +382,7 @@ pub fn for_program(names: &Names) -> Result<(Disk, Option<u64>)> {
 mod tests {
     use super::*;
     use crate::testing::TestProject;
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn closed_files_can_be_copied_and_removed() {
@@ -345,13 +392,14 @@ mod tests {
         for (name, mode) in [("a/b/c", 0o000), ("a/b", 0o500), ("a", 0o000)] {
             fs::set_permissions(test.path(name), fs::Permissions::from_mode(mode)).unwrap();
         }
-        open_up(&test.0.path).unwrap();
-        for (name, mode) in [("a/b/c", 0o400), ("a/b", 0o700), ("a", 0o700)] {
+        open_up(&test.0.path, "u+rX");
+        for (name, mode) in [("a/b/c", 0o400), ("a/b", 0o500), ("a", 0o500)] {
             assert_eq!(fs::metadata(test.path(name)).unwrap().permissions().mode() & 0o777, mode, "{name}");
         }
         copy(&test.path("a"), &test.path("copy")).unwrap();
         assert_eq!(fs::read_to_string(test.path("copy/b/c")).unwrap(), "x");
         fs::set_permissions(test.path("a/b"), fs::Permissions::from_mode(0o000)).unwrap();
+        remove(&test.path("copy")).unwrap();
         remove(&test.path("a")).unwrap();
         assert!(!test.path("a").exists() && Path::new("/etc/passwd").exists());
         remove(&test.path("never")).unwrap();

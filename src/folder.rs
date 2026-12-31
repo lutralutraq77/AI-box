@@ -163,6 +163,12 @@ impl Project {
         Project::named(names, id, &short_name(&path), path)
     }
 
+    /// One that is gone, by the home that it left.
+    pub fn with_home(names: &Names, home: &Path) -> Project {
+        let id = home.file_name().unwrap_or_default().to_string_lossy();
+        Project::named(names, &id, "gone", PathBuf::new())
+    }
+
     /// An empty folder, so that there is nothing to see while you sign in.
     pub fn for_sign_in(names: &Names) -> Result<Project> {
         let path = names.space.join("homes/nothing");

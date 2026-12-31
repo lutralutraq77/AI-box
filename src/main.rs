@@ -83,6 +83,7 @@ ai-box runs Claude Code in a closed container that sees only the folder you star
   ai-box tools [names]    add a browser, other languages or any Debian package to the box
                               (without a name: show the list; none: take them all out)
   ai-box forget           delete Claude's chat history for this project
+  ai-box forget gone      delete it for all projects that are gone
   ai-box new <name>       make an empty project
   ai-box move             copy the project in this folder into the space of AI Box
   ai-box limits [disk] [memory]
@@ -133,7 +134,9 @@ fn run(args: Vec<OsString>) -> Result<u8> {
             let words: Vec<String> = args[1..].iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
             tools::command(&names, || engine::find(&names), &words)?;
         }
-        "limits" if second.is_none() && limits::is_set(&names) => store::show_limits(&names)?,
+        "limits" if second.is_none() && limits::is_set(&names) && store::limits_hold(&names) => {
+            store::show_limits(&names)?;
+        }
         "limits" if second.is_none() && limits::Memory::saved(&names).is_none() => {
             return stop(match store::for_program(&names)? {
                 (_, Some(size)) => format!(
@@ -159,16 +162,21 @@ fn run(args: Vec<OsString>) -> Result<u8> {
             say(format!("Copied, with its chats. To go on there: cd '{}' && ai-box --continue", path.display()));
             say("The old folder is still here. When the new one works, you can delete it.");
         }
+        "forget" if second.as_deref() == Some("gone") => {
+            let third = args.get(2).map(|arg| arg.to_string_lossy().into_owned());
+            sure("Delete Claude's chat history of all projects that are gone?", third.as_deref())?;
+            store::forget_gone(&names)?;
+        }
         "forget" => {
             let project = Project::even_outside(&names)?;
-            let engine = engine::find(&names)?;
+            let engine = engine::find_for_cleaning(&names)?;
             let question =
                 format!("Delete Claude's chat history for {}? The project itself stays.", project.path.display());
             sure(&question, second.as_deref())?;
             store::forget(&engine, &names, &project)?;
         }
         "uninstall" => {
-            let engine = engine::find(&names)?;
+            let engine = engine::find_for_cleaning(&names)?;
             sure(
                 "Remove ai-box, its sign-in, its disk space and all chat histories? Your projects move to your home folder.",
                 second.as_deref(),

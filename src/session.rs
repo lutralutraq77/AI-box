@@ -155,9 +155,14 @@ fn remove_leftovers(engine: &Engine, names: &Names) {
         }
     }
     for entry in fs::read_dir(names.space.join("tmp")).into_iter().flatten().flatten() {
+        // A copy that is still being made
+        let name = entry.file_name();
+        if name.as_bytes().strip_prefix(b"move-").is_some_and(|pid| still_running(&String::from_utf8_lossy(pid))) {
+            continue;
+        }
         // Named after the folder of its session
         let mut session = OsString::from("session.");
-        session.push(entry.file_name());
+        session.push(name);
         if !names.data.join(session).exists() {
             let _ = store::remove(&entry.path());
         }

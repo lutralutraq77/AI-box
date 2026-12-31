@@ -6,6 +6,7 @@
 # limits.sh remove <image file> <folder> <slice>
 set -eu
 umask 022
+trap 'exit 1' HUP INT TERM
 
 stop() {
   echo "ai-box: $1" >&2
@@ -33,15 +34,16 @@ make_space() {
   trap - EXIT
 }
 
-# Moves the end of a file system that is in use
+# Moves the end of a file system that is in use to the end of its file. Also when nothing changed, because
+# an earlier try may have stopped halfway.
 grow_space() {
-  fallocate -l "$3G" "$1" || stop "This disk can't reserve space for a file."
   device="$(findmnt -n -o SOURCE --mountpoint "$2")"
   losetup -c "$device"
   resize2fs "$device" >/dev/null 2>&1 || stop "The space couldn't be made larger."
 }
 
-# A unit, and not a line in /etc/fstab: fstrim would give the reserved space back for those
+# fstrim would give the reserved space back. Without a line in /etc/fstab the weekly one mostly leaves it
+# alone, and with the second unit no other one can do it either.
 mount_space() {
   mkdir -p "$2"
   unit="$(systemd-escape --path --suffix=mount "$2")"
@@ -58,8 +60,38 @@ Options=loop,nosuid,nodev
 [Install]
 WantedBy=multi-user.target
 UNIT
+  keep="${unit%.mount}-keep.service"
+  cat > "/etc/systemd/system/$keep" <<UNIT
+[Unit]
+Description=Keeps the disk space of AI Box reserved
+BindsTo=$unit
+After=$unit
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'echo 0 > "/sys/dev/block/\$\$(findmnt -n -o MAJ:MIN --mountpoint $2 | tr -d " ")/queue/discard_max_bytes"'
+
+[Install]
+WantedBy=$unit
+UNIT
   systemctl daemon-reload
-  systemctl enable --quiet --now "$unit"
+  systemctl enable --quiet "$unit" "$keep"
+  systemctl start "$unit" "$keep"
+}
+
+remove_space() {
+  unit="$(systemd-escape --path --suffix=mount "$2")"
+  keep="${unit%.mount}-keep.service"
+  # When a shell is still in there, the folder goes away as soon as the shell leaves it
+  systemctl disable --quiet --now "$keep" "$unit" 2>/dev/null || true
+  ! findmnt --mountpoint "$2" >/dev/null || umount -l "$2"
+  rm -f -- "/etc/systemd/system/$unit" "/etc/systemd/system/$keep" "$1"
+  systemctl daemon-reload
+  systemctl revert "$3" >/dev/null 2>&1 || true
+  for empty in "$2" "$(dirname "$2")" "$(dirname "$1")"; do
+    rmdir -- "$empty" 2>/dev/null || true
+  done
 }
 
 case "${1:-}" in
@@ -80,26 +112,21 @@ case "${1:-}" in
     if [ "$have" -eq 0 ]; then
       [ "$size" -gt 0 ] || stop "There is no space for AI Box yet. Say how many GB."
       make_space "$file" "$size"
+      # Nothing is in it yet, so a try that fails leaves nothing behind
+      trap 'remove_space "$file" "$folder" "$slice"' EXIT
+    elif [ "$size" -gt "$have" ]; then
+      fallocate -l "${size}G" "$file" || stop "This disk can't reserve space for a file."
     fi
     mount_space "$file" "$folder"
-    [ "$have" -eq 0 ] || [ "$size" -le "$have" ] || grow_space "$file" "$folder" "$size"
+    [ "$have" -eq 0 ] || grow_space "$file" "$folder"
     for name in projects homes tmp; do
       install -d -m 700 -o "$user" -g "$group" "$folder/$name"
     done
     systemctl set-property "$slice" "$@"
+    trap - EXIT
     ;;
   remove)
-    file="$2" folder="$3" slice="$4"
-    unit="$(systemd-escape --path --suffix=mount "$folder")"
-    # When a shell is still in there, the folder goes away as soon as the shell leaves it
-    systemctl disable --quiet --now "$unit" 2>/dev/null || true
-    ! findmnt --mountpoint "$folder" >/dev/null || umount -l "$folder"
-    rm -f -- "/etc/systemd/system/$unit" "$file"
-    systemctl daemon-reload
-    systemctl revert "$slice" >/dev/null 2>&1 || true
-    for empty in "$folder" "$(dirname "$folder")" "$(dirname "$file")"; do
-      rmdir -- "$empty" 2>/dev/null || true
-    done
+    remove_space "$2" "$3" "$4"
     ;;
   *) stop "limits.sh needs set or remove." ;;
 esac
