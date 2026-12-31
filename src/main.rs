@@ -9,6 +9,7 @@ mod folder;
 mod git;
 mod guard;
 mod json;
+mod limits;
 mod names;
 mod program;
 mod screen;
@@ -79,6 +80,10 @@ ai-box runs Claude Code in a closed container that sees only the folder you star
   ai-box login            sign in again
   ai-box update           get the newest Claude Code
   ai-box forget           delete Claude's chat history for this project
+  ai-box new <name>       make an empty project
+  ai-box move             copy the project in this folder into the space of AI Box
+  ai-box limits [disk] [memory]
+                          how much of the server all boxes may use, in GB (without numbers: show it)
   ai-box uninstall        remove ai-box and everything it stored
   ai-box program          what other programs ask, such as a page that shows your boxes
 ";
@@ -121,17 +126,46 @@ fn run(args: Vec<OsString>) -> Result<u8> {
         "log" => session::show_log(&Project::here(&names)?)?,
         "login" => session::login(&names, &engine::find(&names)?)?,
         "update" => engine::find(&names)?.update(&names)?,
+        "limits" if second.is_none() && limits::is_set(&names) => store::show_limits(&names)?,
+        "limits" if second.is_none() && limits::Memory::saved(&names).is_none() => {
+            return stop(match store::for_program(&names)? {
+                (_, Some(size)) => format!(
+                    "AI Box has no limits yet. To reserve {0} GB of disk space for it: ai-box limits {0}",
+                    size / limits::GB
+                ),
+                (disk, None) => format!(
+                    "There is only {} free on the disk of this server, which is too little for AI Box.",
+                    limits::in_words(disk.free)
+                ),
+            });
+        }
+        "limits" => {
+            let third = args.get(2).map(|arg| arg.to_string_lossy().into_owned());
+            store::set_limits(&names, second.as_deref(), third.as_deref())?;
+        }
+        "new" => {
+            let path = store::new_project(&names, second.as_deref().unwrap_or_default())?;
+            say(format!("Made an empty project. To go there and start: cd {} && ai-box", path.display()));
+        }
+        "move" => {
+            let path = store::move_in(&engine::find(&names)?, &names)?;
+            say(format!("Copied, with its chats. To go on there: cd '{}' && ai-box --continue", path.display()));
+            say("The old folder is still here. When the new one works, you can delete it.");
+        }
         "forget" => {
-            let project = Project::here(&names)?;
+            let project = Project::even_outside(&names)?;
             let engine = engine::find(&names)?;
             let question =
                 format!("Delete Claude's chat history for {}? The project itself stays.", project.path.display());
             sure(&question, second.as_deref())?;
-            store::forget(&engine, &project)?;
+            store::forget(&engine, &names, &project)?;
         }
         "uninstall" => {
             let engine = engine::find(&names)?;
-            sure("Remove ai-box, its sign-in and all of its chat histories? Your projects stay.", second.as_deref())?;
+            sure(
+                "Remove ai-box, its sign-in, its disk space and all chat histories? Your projects move to your home folder.",
+                second.as_deref(),
+            )?;
             store::uninstall(&engine, &names)?;
         }
         other if other.is_empty() || other.starts_with('-') => {

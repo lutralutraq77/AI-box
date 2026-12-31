@@ -5,7 +5,7 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::walk::{Entry, show};
+use crate::walk::{Entry, read_small, show};
 use crate::{About, Result, sys};
 
 /// Endings of examples and public keys, which hold no secret.
@@ -57,7 +57,9 @@ pub fn find(project: &Path, entries: &[Entry]) -> Result<BTreeSet<PathBuf>> {
             // Closed to reading, but Claude has your user number, so it could open it
             data.uid() == sys::user()
         } else {
-            may_be_secret(entry.name()) && holds_secret(&fs::read(&target).about(show(&target))?)
+            // One that is too large to look through is covered to be sure
+            may_be_secret(entry.name())
+                && read_small(&target).about(show(&target))?.is_none_or(|content| holds_secret(&content))
         };
         if secret {
             found.insert(target);

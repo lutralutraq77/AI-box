@@ -21,6 +21,9 @@ use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
 const MARKER: &str = "marker-that-must-stay-secret";
+/// In GB, for all boxes together
+const SPACE: &str = "5";
+const MEMORY: &str = "2";
 const SOURCE: &str = env!("CARGO_MANIFEST_DIR");
 
 unsafe extern "C" {
@@ -73,6 +76,8 @@ struct Test {
     /// A pretend home folder. Podman still finds its images in the real one.
     home: String,
     tool: String,
+    /// The part of the disk that is only for the boxes of these tests
+    space: String,
     /// This test's own project folder
     project: String,
 }
@@ -86,7 +91,10 @@ impl Test {
         let home = format!("{real_home}/ai-box-test-{}", std::process::id());
         // Never the one you use yourself
         let tool = format!("{home}/.local/bin/ai-box");
-        Test { engine, real_home, project: format!("{home}/projects/first"), home, tool }
+        let name = finish(Command::new("id").arg("-un"), "").out;
+        let space = format!("/srv/ai-box/test-{}", name.trim());
+        // Until there is a space
+        Test { engine, real_home, project: home.clone(), space, home, tool }
     }
 
     /// Installs ai-box and builds the box once, so that no test has to wait for it.
@@ -94,12 +102,26 @@ impl Test {
         fs::create_dir_all(&self.project).unwrap();
         let done = finish(self.command("bash").arg(format!("{SOURCE}/install.sh")), "");
         assert_eq!(done.code, 0, "{}", done.err);
+        self.limits_come_first();
         write(format!("{}/.config/ai-box/token", self.home), &format!("sk-ant-oat01-{}\n", "a".repeat(60)));
         for file in [MARKER, ".ssh/id_ed25519", "other-project/notes"] {
             write(format!("{}/{file}", self.home), MARKER);
         }
-        let built = self.inside("true");
+        fs::create_dir_all(self.first()).unwrap();
+        let built = self.inside_of(&self.first(), "true");
         assert_eq!(built.code, 0, "{}", built.err);
+    }
+
+    /// Without limits nothing starts. Then sets them, which needs sudo without a password.
+    fn limits_come_first(&self) {
+        let project = format!("{}/outside", self.home);
+        fs::create_dir_all(&project).unwrap();
+        let end = self.inside_of(&project, "echo started");
+        assert!(end.code == 1 && end.err.contains("no limits yet"), "{}{}", end.out, end.err);
+        assert!(self.run(&["program", "state"]).out.contains(r#""kind":"limits""#));
+        let set = self.run(&["limits", SPACE, MEMORY]);
+        assert_eq!(set.code, 0, "{}", set.err);
+        assert!(set.out.contains("Memory: 2.0 GB"), "{}", set.out);
     }
 
     fn clean_up(&self) {
@@ -140,7 +162,7 @@ impl Test {
     }
 
     fn first(&self) -> String {
-        format!("{}/projects/first", self.home)
+        format!("{}/projects/first", self.space)
     }
 
     fn ask_engine(&self, args: &[&str]) -> String {
@@ -186,7 +208,8 @@ exec {} "${{args[@]}}"
     /// Spoils the options, and looks whether Claude stays away.
     fn assert_not_started(&self, spoil: &str, reason: &str) {
         write(format!("{}/.env", self.project), MARKER);
-        let path = self.shim(&self.project.replace("/projects/", "/shims/"), spoil);
+        let shims = self.project.replace(&format!("{}/projects/", self.space), &format!("{}/shims/", self.home));
+        let path = self.shim(&shims, spoil);
         let end = finish(self.tool().arg("shell").env("PATH", path), "touch started; echo started; cat .env");
         assert_ne!(end.code, 0);
         assert!(!end.out.contains("started"));
@@ -332,6 +355,15 @@ fn test_3_unsafe_folders_are_refused(test: &Test) {
         assert_eq!(end.code, 1, "{folder}");
         assert!(!end.out.contains("started"), "{folder}");
         assert!(end.err.contains("ai-box: Th"), "{folder}: {}", end.err);
+    }
+}
+
+fn test_3_only_folders_in_the_space_are_used(test: &Test) {
+    let end = test.inside_of(&format!("{}/other-project", test.home), "echo started");
+    assert!(!end.out.contains("started") && end.err.contains("ai-box move"), "{}", end.err);
+    for folder in ["projects", "homes", ""] {
+        let end = test.inside_of(&format!("{}/{folder}", test.space), "echo started");
+        assert!(end.code == 1 && !end.out.contains("started"), "{folder}: {}", end.err);
     }
 }
 
@@ -718,6 +750,150 @@ fn test_8_closed_folder_stops_the_start(test: &Test) {
     assert!(!end.out.contains("started"));
 }
 
+fn test_8_does_not_start_without_limits(test: &Test) {
+    let closed = "the box could write on the server's own disk";
+    let writable = r#"for i in "${!args[@]}"; do [ "${args[i]}" != --read-only ] || unset "args[i]"; done"#;
+    test.assert_not_started(writable, closed);
+    test.assert_not_started("drop '*,dst=/tmp'", "is not in the space of AI Box");
+    let group = "for i in \"${!args[@]}\"; do [ \"${args[i]}\" != --cgroup-parent ] || args[i+1]=other.slice; done";
+    test.assert_not_started(group, "aren't in a group with limits");
+}
+
+fn test_8_does_not_start_when_the_group_has_no_limits(test: &Test) {
+    // Takes the limit off when the guard starts, after ai-box has set it
+    let slice = format!("aiboxtest{}.slice", unsafe { getuid() });
+    let set = if test.engine == "podman" { "systemctl --user" } else { "sudo -n systemctl" };
+    let spoil =
+        format!("[[ \" $* \" != *' --entrypoint '* ]] || {set} set-property --runtime {slice} MemoryMax=infinity");
+    test.assert_not_started(&spoil, "The limits on memory and processes don't work");
+    let again = test.run(&["limits", SPACE, MEMORY]);
+    assert_eq!(again.code, 0, "{}", again.err);
+    assert!(test.inside("echo started").out.contains("started"));
+}
+
+// 10. It can't use up the server
+
+fn test_10_disk_space_has_an_end(test: &Test) {
+    let own = || fs::read_dir(format!("{}/.local/share/ai-box", test.home)).unwrap().count();
+    let before = own();
+    let end = test.inside(
+        "for to in ~ . /tmp /var/tmp; do fallocate -l 6G $to/big 2>/dev/null && echo TOO-MUCH; rm -f $to/big; done\n\
+         for to in / /run /usr /etc /work /opt /run/ai-box; do touch $to/x 2>/dev/null && echo WRITTEN $to; done\n\
+         stat -c %d ~ . /tmp /var/tmp | sort -u | wc -l\n\
+         fallocate -l 4G ~/most; dd if=/dev/zero of=/tmp/rest bs=1M 2>&1 | grep -o 'No space left'; rm /tmp/rest; echo end",
+    );
+    assert_eq!(end.out, "1\nNo space left\nend\n", "{}", end.err);
+    assert_eq!(own(), before);
+    // The next start says so, and still works
+    let next =
+        test.inside("fallocate -l 20M spare; dd if=/dev/zero of=fill bs=1M 2>/dev/null; rm spare; echo still-here");
+    assert!(next.out.contains("still-here"), "{}", next.err);
+    let shown = test.run(&["limits"]);
+    assert!(shown.out.contains(&format!("  {}\n", test.project.rsplit('/').next().unwrap())), "{}", shown.out);
+    let next = test.inside("rm -f fill ~/most; echo cleaned");
+    assert!(next.out.contains("cleaned"), "{}", next.err);
+    assert!(next.err.contains("almost full"), "{}", next.err);
+}
+
+fn test_10_nothing_of_a_session_stays_in_the_temporary_folder(test: &Test) {
+    test.inside("mkdir -p /tmp/a/b; touch /tmp/a/b/c; chmod 500 /tmp/a/b /tmp/a");
+    assert_eq!(fs::read_dir(format!("{}/tmp", test.space)).unwrap().count(), 0);
+}
+
+fn test_10_memory_has_an_end(test: &Test) {
+    let end = test.inside(
+        "cat /sys/fs/cgroup/memory.max /sys/fs/cgroup/pids.max; ulimit -c\n\
+         python3 -c 'x = bytearray(3 << 30); print(\"TOO-MUCH\")'; echo code $?\n\
+         dd if=/dev/zero of=/dev/shm/x bs=1M count=1100 2>&1 | grep -o 'No space left'; echo end",
+    );
+    assert_eq!(end.out, "2147483648\n8192\n0\ncode 137\nNo space left\nend\n", "{}", end.err);
+}
+
+fn test_10_two_boxes_share_one_memory(test: &Test) {
+    // Each could have this much alone, but not both
+    let hold = "import os, sys, time\nx = bytearray(1300 << 20)\nprint('HELD', flush=True)\nopen(sys.argv[1], 'w')\n\
+                while not os.path.exists('over'): time.sleep(0.1)";
+    write(format!("{}/hold.py", test.project), hold);
+    let (first, second) = thread::scope(|scope| {
+        let first = scope.spawn(|| test.inside("python3 hold.py one; echo code $?"));
+        wait_for(|| test.exists("one"));
+        let second = scope.spawn(|| test.inside("python3 hold.py two; echo code $?"));
+        wait_for(|| test.exists("two") || second.is_finished() || first.is_finished());
+        write(format!("{}/over", test.project), "");
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let ended = [&first, &second].iter().filter(|end| !end.out.contains("code 0")).count();
+    assert_eq!(ended, 1, "{}{}{}{}", first.out, first.err, second.out, second.err);
+}
+
+fn test_10_a_new_project_and_an_old_one_come_into_the_space(test: &Test) {
+    assert_eq!(test.run(&["new", "../x"]).code, 1);
+    assert_eq!(test.run(&["new", "fresh"]).code, 0);
+    assert_eq!(test.run(&["new", "fresh"]).code, 1);
+    let fresh = format!("{}/projects/fresh", test.space);
+    assert_eq!(test.inside_of(&fresh, "echo started").out, "started\n");
+
+    let old = format!("{}/old one", test.home);
+    write(format!("{old}/.env"), MARKER);
+    write(format!("{old}/a/code"), "x");
+    symlink("a/code", format!("{old}/link")).unwrap();
+    // As the program did it before there was a space: chats in a volume, and a list of sites
+    let id = finish(&mut Command::new("sha256sum"), &old).out[..16].to_string();
+    let volume = format!("ai-box-test-{}-{id}", unsafe { getuid() });
+    let image = format!("localhost/ai-box:test-u{}", unsafe { getuid() });
+    let user = format!("{0}:{0}", unsafe { getuid() });
+    let mount = format!("type=volume,src={volume},dst=/home/claude");
+    let mut args = vec!["run", "--rm", "--user", &user, "--mount", &mount, "--entrypoint", "sh"];
+    if test.engine == "podman" {
+        args.push("--userns=keep-id");
+    }
+    args.extend([image.as_str(), "-c", "mkdir ~/closed; echo chat > ~/closed/history; chmod 500 ~/closed"]);
+    args.insert(1, "--env=HOME=/home/claude");
+    test.ask_engine(&args);
+    write(format!("{}/.config/ai-box/projects/{id}/allowed-sites", test.home), "example.com\n");
+
+    let moved = finish(test.tool().args(["program", "move"]).current_dir(&old), "");
+    let new = format!("{}/projects/old one", test.space);
+    assert_eq!(moved.out, format!("{{\"path\":\"{new}\"}}\n"), "{}", moved.err);
+    assert_eq!(read(format!("{old}/.env")), MARKER);
+    assert_eq!(read(format!("{new}/.env")), MARKER);
+    assert_eq!(fs::read_link(format!("{new}/link")).unwrap(), Path::new("a/code"));
+    assert_eq!(test.inside_of(&new, "cat ~/closed/history link .env").out, "chat\nx");
+    assert!(finish(test.tool().arg("allow").current_dir(&new), "").out.contains("example.com"));
+    // A second time it would write over the new one
+    assert_eq!(finish(test.tool().arg("move").current_dir(&old), "").code, 1);
+    assert_eq!(finish(test.tool().args(["forget", "--yes"]).current_dir(&old), "").code, 0);
+    assert!(!test.ask_engine(&["volume", "ls", "-q"]).contains(&volume));
+    assert_eq!(test.inside_of(&new, "cat ~/closed/history").out, "chat\n");
+}
+
+fn test_10_the_space_can_become_larger_but_not_smaller(test: &Test) {
+    let blocks = || test.run(&["program", "state"]).out.split("\"total\":").nth(1).unwrap()[..10].to_string();
+    let before = blocks();
+    assert_eq!(test.run(&["limits", "x"]).code, 1);
+    let grown = test.run(&["limits", "6"]);
+    assert_eq!(grown.code, 0, "{}", grown.err);
+    assert!(grown.out.contains("Memory: 2.0 GB"), "{}", grown.out);
+    assert!(blocks() > before, "{before} {}", blocks());
+    let smaller = test.run(&["limits", "5"]);
+    assert!(smaller.code == 1 && smaller.err.contains("not smaller"), "{}", smaller.err);
+    assert!(test.run(&["limits"]).out.contains("Disk space: "));
+}
+
+fn test_10_without_its_disk_nothing_starts(test: &Test) {
+    let mount = |what: &str| {
+        let unit = finish(Command::new("systemd-escape").args(["--path", "--suffix=mount", &test.space]), "").out;
+        assert!(Command::new("sudo").args(["-n", "systemctl", what, unit.trim()]).status().unwrap().success());
+    };
+    mount("stop");
+    let end = test.inside_of(&format!("{}/other-project", test.home), "echo started");
+    let start = finish(test.tool().args(["program", "new", "nowhere"]).current_dir(&test.home), "");
+    mount("start");
+    assert!(!end.out.contains("started"), "{}", end.err);
+    assert!(start.code == 1 && start.err.contains("isn't there"), "{}", start.err);
+    assert!(test.inside("echo started").out.contains("started"));
+}
+
 // 9. Easy to clean up
 
 /// Two ends of a pretend terminal: the screen, and what a program is connected to.
@@ -806,12 +982,17 @@ fn test_9_uninstall_leaves_nothing_but_the_project(test: &Test) {
     write(format!("{}/work", test.project), "mine");
     test.inside("echo chat > ~/history");
     assert_eq!(test.run(&["uninstall", "--yes"]).code, 0);
-    assert_eq!(read(format!("{}/work", test.project)), "mine");
+    let name = test.project.rsplit('/').next().unwrap();
+    assert_eq!(read(format!("{}/ai-box-projects/{name}/work", test.home)), "mine");
+    assert!(!Path::new(&test.space).exists());
+    let slice = format!("aiboxtest{}.slice", unsafe { getuid() });
+    let limit = finish(Command::new("systemctl").args(["show", &slice, "--property=MemoryMax"]), "").out;
+    assert_eq!(limit, "MemoryMax=infinity\n");
     assert_eq!(test.leftovers(), 0);
     assert!(!test.ask_engine(&["volume", "ls", "-q"]).contains("ai-box-test-"));
     assert!(!test.ask_engine(&["images", "--format", "{{.Repository}}:{{.Tag}}"]).contains("ai-box:test-"));
     let left = finish(Command::new("find").args([&test.home, "-mindepth", "1", "-name", "*ai-box*"]), "");
-    assert_eq!(left.out, "");
+    assert_eq!(left.out, format!("{}/ai-box-projects\n", test.home));
 }
 
 macro_rules! tests {
@@ -830,6 +1011,7 @@ fn main() -> ExitCode {
         test_2_nothing_else_of_yours_is_visible
         test_2_other_projects_history_is_not_visible
         test_3_unsafe_folders_are_refused
+        test_3_only_folders_in_the_space_are_used
         test_4_secrets_look_empty_inside_and_stay_the_same_outside
         test_4_closed_files_stay_closed
         test_4_changing_a_secret_during_a_session_stops_it
@@ -854,6 +1036,15 @@ fn main() -> ExitCode {
         test_8_does_not_start_with_a_guard_that_lets_everything_through
         test_8_does_not_start_with_powers
         test_8_closed_folder_stops_the_start
+        test_8_does_not_start_without_limits
+        test_8_does_not_start_when_the_group_has_no_limits
+        test_10_disk_space_has_an_end
+        test_10_nothing_of_a_session_stays_in_the_temporary_folder
+        test_10_memory_has_an_end
+        test_10_two_boxes_share_one_memory
+        test_10_a_new_project_and_an_old_one_come_into_the_space
+        test_10_the_space_can_become_larger_but_not_smaller
+        test_10_without_its_disk_nothing_starts
         test_9_lost_connection_leaves_nothing_running
         test_9_forget_deletes_this_projects_history_only
         test_9_update_builds_a_working_box
@@ -874,7 +1065,7 @@ fn main() -> ExitCode {
         failed.push("installing");
     } else {
         for (name, run) in &chosen {
-            test.project = format!("{}/projects/{name}", test.home);
+            test.project = format!("{}/projects/{name}", test.space);
             fs::create_dir_all(&test.project).unwrap();
             let start = Instant::now();
             let passed = catch_unwind(AssertUnwindSafe(|| run(&test))).is_ok();
@@ -884,7 +1075,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    test.project = test.first();
+    test.project = test.home.clone();
     test.clean_up();
     println!("{} container tests, {} failed: {}", chosen.len(), failed.len(), failed.join(" "));
     if failed.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE }
