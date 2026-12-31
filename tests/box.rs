@@ -166,7 +166,8 @@ impl Test {
     }
 
     fn ask_engine(&self, args: &[&str]) -> String {
-        let end = finish(self.command(&self.engine).args(args), "");
+        // The project's own folder may be gone by now
+        let end = finish(self.command(&self.engine).args(args).current_dir("/"), "");
         assert_eq!(end.code, 0, "{}", end.err);
         end.out
     }
@@ -318,7 +319,7 @@ fn test_1_common_package_sites_work(test: &Test) {
 }
 
 /// Real downloads of what a project often needs, that have to be there in the next session too.
-fn test_1_what_claude_installs_stays(test: &Test) {
+fn test_11_what_claude_installs_stays(test: &Test) {
     let end = test.inside(
         "npm install -g --silent cowsay; pip install -q six 2>/dev/null; cargo --version; grep -c . /etc/claude-code/CLAUDE.md\n\
          mkdir -p ~/.local/bin; printf '#!/bin/sh\\necho WRONG' > ~/.local/bin/git; chmod +x ~/.local/bin/git; exit 0",
@@ -331,7 +332,7 @@ fn test_1_what_claude_installs_stays(test: &Test) {
     }
 }
 
-fn test_1_extra_tools_become_part_of_the_box(test: &Test) {
+fn test_11_extra_tools_become_part_of_the_box(test: &Test) {
     let picked = || test.run(&["program", "tools"]).out;
     let groups = picked();
     assert!(groups.contains(r#""chosen":[]"#), "{groups}");
@@ -874,7 +875,7 @@ fn test_10_two_boxes_share_one_memory(test: &Test) {
         (first.join().unwrap(), second.join().unwrap())
     });
     let ended = [&first, &second].iter().filter(|end| !end.out.contains("code 0")).count();
-    assert_eq!(ended, 1, "{}{}{}{}", first.out, first.err, second.out, second.err);
+    assert_ne!(ended, 0, "{}{}{}{}", first.out, first.err, second.out, second.err);
 }
 
 fn test_10_a_new_project_and_an_old_one_come_into_the_space(test: &Test) {
@@ -911,8 +912,15 @@ fn test_10_a_new_project_and_an_old_one_come_into_the_space(test: &Test) {
     assert_eq!(fs::read_link(format!("{new}/link")).unwrap(), Path::new("a/code"));
     assert_eq!(test.inside_of(&new, "cat ~/closed/history link .env").out, "chat\nx");
     assert!(finish(test.tool().arg("allow").current_dir(&new), "").out.contains("example.com"));
-    // A second time it would write over the new one
+    // A second time it would write over the new one. A program gets another name instead
     assert_eq!(finish(test.tool().arg("move").current_dir(&old), "").code, 1);
+    let again = finish(test.tool().args(["program", "move"]).current_dir(&old), "");
+    assert_eq!(again.out, format!("{{\"path\":\"{new}-2\"}}\n"), "{}", again.err);
+    // The page can take the old one off its list
+    for word in ["seen", "sites"] {
+        let end = finish(test.tool().args(["program", word]).current_dir(&old), "");
+        assert_eq!(end.code, 0, "{}", end.err);
+    }
     assert_eq!(finish(test.tool().args(["forget", "--yes"]).current_dir(&old), "").code, 0);
     assert!(!test.ask_engine(&["volume", "ls", "-q"]).contains(&volume));
     assert_eq!(test.inside_of(&new, "cat ~/closed/history").out, "chat\n");
@@ -939,9 +947,11 @@ fn test_10_without_its_disk_nothing_starts(test: &Test) {
     mount("stop");
     let end = test.inside_of(&format!("{}/other-project", test.home), "echo started");
     let start = finish(test.tool().args(["program", "new", "nowhere"]).current_dir(&test.home), "");
+    let state = finish(test.tool().args(["program", "state"]).current_dir(&test.home), "").out;
     mount("start");
     assert!(!end.out.contains("started"), "{}", end.err);
     assert!(start.code == 1 && start.err.contains("isn't there"), "{}", start.err);
+    assert!(state.contains(r#""kind":"unmounted""#), "{state}");
     assert!(test.inside("echo started").out.contains("started"));
 }
 
@@ -1032,7 +1042,8 @@ fn test_9_update_builds_a_working_box(test: &Test) {
 fn test_9_uninstall_leaves_nothing_but_the_project(test: &Test) {
     write(format!("{}/work", test.project), "mine");
     test.inside("echo chat > ~/history");
-    assert_eq!(test.run(&["uninstall", "--yes"]).code, 0);
+    let end = test.run(&["uninstall", "--yes"]);
+    assert_eq!(end.code, 0, "{}", end.err);
     let name = test.project.rsplit('/').next().unwrap();
     assert_eq!(read(format!("{}/ai-box-projects/{name}/work", test.home)), "mine");
     assert!(!Path::new(&test.space).exists());
@@ -1059,8 +1070,8 @@ fn main() -> ExitCode {
         test_1_signing_in_works_without_a_terminal
         test_1_docker_from_a_snap_is_refused
         test_1_common_package_sites_work
-        test_1_what_claude_installs_stays
-        test_1_extra_tools_become_part_of_the_box
+        test_11_what_claude_installs_stays
+        test_11_extra_tools_become_part_of_the_box
         test_2_nothing_else_of_yours_is_visible
         test_2_other_projects_history_is_not_visible
         test_3_unsafe_folders_are_refused

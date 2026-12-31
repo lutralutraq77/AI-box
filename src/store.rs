@@ -132,8 +132,8 @@ fn need_room(folder: &Path, needed: u64) -> Result<()> {
 }
 
 /// Copies the project in the current folder into the space, with its chats and its sites. The old one stays
-/// as it is.
-pub fn move_in(engine: &Engine, names: &Names) -> Result<PathBuf> {
+/// as it is. If its name is taken there, it gets a number behind it when `numbered`, or else nothing happens.
+pub fn move_in(engine: &Engine, names: &Names, numbered: bool) -> Result<PathBuf> {
     limits::need_space(names)?;
     let old = match Project::look(names)? {
         (_, None) => return stop("This project is in the space of AI Box already."),
@@ -144,7 +144,14 @@ pub fn move_in(engine: &Engine, names: &Names) -> Result<PathBuf> {
         return stop("Claude is still running in this folder. Stop it first.");
     }
     let name = old.path.file_name().unwrap_or_default();
-    let path = names.projects().join(name);
+    let mut path = names.projects().join(name);
+    let mut n = 1;
+    while numbered && path.symlink_metadata().is_ok() {
+        n += 1;
+        let mut other = name.to_os_string();
+        other.push(format!("-{n}"));
+        path = names.projects().join(other);
+    }
     if path.symlink_metadata().is_ok() {
         return stop(format!("There is a project with this name already: {}", show(&path)));
     }
@@ -190,19 +197,27 @@ fn copy_old_home(engine: &Engine, names: &Names, old: &Project, to: &Path) -> Re
     if status.success() { Ok(()) } else { stop("Claude's chats couldn't be copied, so nothing was moved.") }
 }
 
-/// Deletes a file or folder that Claude could write in. Programs in the box can close their folders to
-/// writing, and then nothing in them could be deleted.
-pub fn remove(path: &Path) -> Result<()> {
-    let mut folders = vec![path.to_path_buf()];
-    while let Some(folder) = folders.pop() {
-        if !fs::symlink_metadata(&folder).is_ok_and(|data| data.is_dir()) {
-            continue;
+/// Opens everything in a folder for its owner. Programs in the box can close their files and folders, and
+/// then nobody could copy or delete them.
+fn open_up(path: &Path) -> Result<()> {
+    let mut all = vec![path.to_path_buf()];
+    while let Some(path) = all.pop() {
+        let Ok(data) = fs::symlink_metadata(&path) else { continue };
+        let mode = data.permissions().mode();
+        let needed = if data.is_dir() { 0o700 } else { 0o400 };
+        if (data.is_dir() || data.is_file()) && mode & needed != needed {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode | needed)).about(show(&path))?;
         }
-        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).about(show(&folder))?;
-        let below = fs::read_dir(&folder).about(show(&folder))?.flatten();
-        folders
-            .extend(below.filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir())).map(|entry| entry.path()));
+        if data.is_dir() {
+            all.extend(fs::read_dir(&path).about(show(&path))?.flatten().map(|entry| entry.path()));
+        }
     }
+    Ok(())
+}
+
+/// Deletes a file or folder that Claude could write in.
+pub fn remove(path: &Path) -> Result<()> {
+    open_up(path)?;
     match fs::symlink_metadata(path) {
         Err(_) => Ok(()),
         Ok(data) if data.is_dir() => fs::remove_dir_all(path).about(show(path)),
@@ -241,6 +256,7 @@ fn bring_out(names: &Names) -> Result<Option<PathBuf>> {
     say(format!("Copying your projects to {}", to.display()));
     fs::create_dir(&to).about(to.display())?;
     for (path, _) in all {
+        open_up(&path)?;
         copy(&path, &to)?;
     }
     Ok(Some(to))
@@ -314,4 +330,30 @@ pub fn for_program(names: &Names) -> Result<(Disk, Option<u64>)> {
     let disk = Disk::of(Path::new("/var/lib"))?;
     let size = limits::suggested(disk.free);
     Ok((disk, size.map(|size| size * GB)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::TestProject;
+
+    #[test]
+    fn closed_files_can_be_copied_and_removed() {
+        let test = TestProject::new();
+        test.write("a/b/c", "x");
+        std::os::unix::fs::symlink("/etc", test.path("a/link")).unwrap();
+        for (name, mode) in [("a/b/c", 0o000), ("a/b", 0o500), ("a", 0o000)] {
+            fs::set_permissions(test.path(name), fs::Permissions::from_mode(mode)).unwrap();
+        }
+        open_up(&test.0.path).unwrap();
+        for (name, mode) in [("a/b/c", 0o400), ("a/b", 0o700), ("a", 0o700)] {
+            assert_eq!(fs::metadata(test.path(name)).unwrap().permissions().mode() & 0o777, mode, "{name}");
+        }
+        copy(&test.path("a"), &test.path("copy")).unwrap();
+        assert_eq!(fs::read_to_string(test.path("copy/b/c")).unwrap(), "x");
+        fs::set_permissions(test.path("a/b"), fs::Permissions::from_mode(0o000)).unwrap();
+        remove(&test.path("a")).unwrap();
+        assert!(!test.path("a").exists() && Path::new("/etc/passwd").exists());
+        remove(&test.path("never")).unwrap();
+    }
 }
