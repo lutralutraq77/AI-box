@@ -15,11 +15,18 @@ RUN npm install -g @anthropic-ai/claude-code@latest \
  && npm cache clean --force \
  && claude --version
 
-# The extra tools that you picked with `ai-box tools`
+# The extra tools that you picked with `ai-box tools`. None may take the place of what is there already. Java and
+# Maven don't look at HTTPS_PROXY, so they are told the way out in their own settings
 ARG TOOLS=""
 RUN if [ -n "${TOOLS}" ]; then \
-      apt-get update && apt-get install -y --no-install-recommends ${TOOLS} && rm -rf /var/lib/apt/lists/*; \
+      apt-get update && apt-get install -y --no-install-recommends --no-remove ${TOOLS} && rm -rf /var/lib/apt/lists/*; \
     fi \
+ && if [ -f /etc/maven/settings.xml ]; then \
+      sed -i '/^  <\/proxies>/i <proxy><id>ai-box</id><active>true</active><protocol>http</protocol><host>127.0.0.1</host><port>3128</port><nonProxyHosts>localhost|127.*</nonProxyHosts></proxy>' /etc/maven/settings.xml; \
+    fi \
+ && for java in /etc/java-*-openjdk/net.properties; do if [ -f "$java" ]; then \
+      printf '\nhttp.proxyHost=127.0.0.1\nhttp.proxyPort=3128\nhttps.proxyHost=127.0.0.1\nhttps.proxyPort=3128\n' >>"$java"; \
+    fi; done \
  && mkdir -p /etc/chromium.d \
  && echo 'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --disable-dev-shm-usage"' >/etc/chromium.d/ai-box
 

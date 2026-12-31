@@ -49,6 +49,11 @@ fn clean<'a>(words: impl IntoIterator<Item = &'a str>) -> Result<Vec<String>> {
     Ok(words.into_iter().map(str::to_string).collect())
 }
 
+/// What was picked before and isn't any more.
+fn left_out(old: &[String], new: &[String]) -> Vec<String> {
+    old.iter().filter(|one| !new.contains(one)).cloned().collect()
+}
+
 fn is_group(word: &str) -> bool {
     GROUPS.iter().any(|(name, ..)| *name == word)
 }
@@ -75,7 +80,8 @@ pub fn about(tools: &[String]) -> String {
         none if none.is_empty() => "none. The user can add some with: ai-box tools".to_string(),
         some => some,
     };
-    include_str!("../image/about.md").replace("EXTRA_PACKAGES", &extra)
+    let chosen = if tools.is_empty() { "nothing yet".to_string() } else { format!("`{}`", tools.join(" ")) };
+    include_str!("../image/about.md").replace("EXTRA_PACKAGES", &extra).replace("CHOSEN_TOOLS", &chosen)
 }
 
 /// `ai-box tools`: shows them, or builds the box again with new ones.
@@ -96,6 +102,10 @@ pub fn command(names: &Names, engine: impl FnOnce() -> Result<Engine>, words: &[
         words => clean(words.iter().map(String::as_str))?,
     };
     let engine = engine()?;
+    let gone = left_out(&chosen(names), &new);
+    if !gone.is_empty() {
+        say(format!("This list replaces the one before. Not in the new box: {}", gone.join(", ")));
+    }
     say("Building the box with these tools. A browser or a language can take a few minutes.");
     engine.build_with(names, &new)?;
     // Only now, so that a package that doesn't exist leaves the box as it was
@@ -144,6 +154,12 @@ mod tests {
     }
 
     #[test]
+    fn a_new_list_says_what_it_leaves_out() {
+        assert_eq!(left_out(&of(&["browser", "go"]), &of(&["ffmpeg", "go"])), ["browser"]);
+        assert!(left_out(&[], &of(&["go"])).is_empty());
+    }
+
+    #[test]
     fn every_group_holds_real_names() {
         for (name, about, packages) in GROUPS {
             assert!(is_group(name) && !about.is_empty());
@@ -157,5 +173,7 @@ mod tests {
         assert!(about(&of(&["go"])).contains("golang"));
         assert!(about(&[]).contains("ai-box tools"));
         assert!(!about(&[]).contains("EXTRA_PACKAGES"));
+        assert!(about(&of(&["go", "jq"])).contains("they picked is `go jq`"));
+        assert!(about(&[]).contains("they picked is nothing yet"));
     }
 }

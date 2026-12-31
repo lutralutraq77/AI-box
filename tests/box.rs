@@ -341,7 +341,8 @@ fn test_11_extra_tools_become_part_of_the_box(test: &Test) {
         groups.split(r#""packages":""#).skip(1).flat_map(|rest| rest.split('"').next().unwrap().split(' ')).collect();
     assert!(packages.len() > 20, "{groups}");
     let image = format!("localhost/ai-box:test-u{}", unsafe { getuid() });
-    let dry = format!("apt-get update -qq && apt-get install -s --no-install-recommends {}", packages.join(" "));
+    let dry =
+        format!("apt-get update -qq && apt-get install -s --no-install-recommends --no-remove {}", packages.join(" "));
     test.ask_engine(&["run", "--rm", "--user", "0:0", "--entrypoint", "sh", &image, "-c", &dry]);
 
     let wrong = test.run(&["tools", "no-such-package-anywhere"]);
@@ -350,9 +351,14 @@ fn test_11_extra_tools_become_part_of_the_box(test: &Test) {
     assert_eq!(picked(), groups);
     assert_eq!(test.inside("echo still-works").out, "still-works\n");
 
-    let done = test.run(&["tools", "browser", "sqlite3"]);
+    // Debian's rustup would take out the Rust that is always there
+    let instead = test.run(&["tools", "rustup"]);
+    assert_eq!(instead.code, 1, "{}", instead.err);
+    assert_eq!(picked(), groups);
+
+    let done = test.run(&["tools", "browser", "java", "sqlite3"]);
     assert_eq!(done.code, 0, "{}", done.err);
-    assert!(picked().contains(r#""chosen":["browser","sqlite3"]"#), "{}", picked());
+    assert!(picked().contains(r#""chosen":["browser","java","sqlite3"]"#), "{}", picked());
     // A website that runs in the box, and a picture of it
     let end = test.inside(
         "echo '<h1>Hello</h1>' > index.html; python3 -m http.server -b 127.0.0.1 3000 >/dev/null 2>&1 & sleep 2\n\
@@ -363,8 +369,24 @@ fn test_11_extra_tools_become_part_of_the_box(test: &Test) {
     for part in ["PNG", "<h1>Hello</h1>", "42\n1\n"] {
         assert!(end.out.contains(part), "{part}: {}{}", end.out, end.err);
     }
-    // None takes them out
-    assert_eq!(test.run(&["tools", "none"]).code, 0);
+    // Java and Maven find the way out, and only to what is open
+    let get = "mvn -B -q org.apache.maven.plugins:maven-dependency-plugin:3.6.1:get -Dartifact=junit:junit:4.13.2";
+    let java = "echo 'class A { public static void main(String[] a) throws Exception { System.out.println(((java.net.HttpURLConnection) \
+         new java.net.URL(a[0]).openConnection()).getResponseCode()); } }' > A.java; java A.java https://repo.maven.apache.org/maven2/";
+    assert_ne!(test.inside(get).code, 0);
+    assert_eq!(test.run(&["allow", "repo.maven.apache.org"]).code, 0);
+    let end = test.inside(&format!("{get} && ls ~/.m2/repository/junit/junit/4.13.2/junit-4.13.2.jar; {java}"));
+    for part in ["junit-4.13.2.jar", "200"] {
+        assert!(end.out.contains(part), "{part}: {}{}", end.out, end.err);
+    }
+
+    // None takes them out, and the boxes before leave nothing behind
+    let none = test.run(&["tools", "none"]);
+    assert_eq!(none.code, 0, "{}", none.err);
+    assert!(none.err.contains("Not in the new box: browser, java, sqlite3"), "{}", none.err);
+    let owner = format!("label=ai-box.owner=ai-box-test-{}", unsafe { getuid() });
+    let old = test.ask_engine(&["images", "-q", "--filter", "dangling=true", "--filter", &owner]);
+    assert_eq!(old, "", "boxes that were replaced");
     assert_eq!(picked(), groups);
     assert_eq!(test.inside("command -v chromium || echo gone").out, "gone\n");
 }

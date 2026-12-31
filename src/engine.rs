@@ -171,7 +171,14 @@ impl Engine {
         self.build(names, tools, false)
     }
 
+    /// Boxes that a newer one replaced. One that is still in use stays until the next time.
+    pub fn remove_old_images(&self, names: &Names) {
+        self.ask(["image", "prune", "-f", "--filter", &format!("label=ai-box.owner={}", names.prefix)]);
+    }
+
     fn build(&self, names: &Names, tools: &[String], fresh: bool) -> Result<()> {
+        let id = || self.ask(["image", "inspect", &names.image, "--format", "{{.Id}}"]);
+        let old = id();
         let usual = CONTAINERFILE.lines().find_map(|line| line.strip_prefix("ARG BASE=")).unwrap_or_default();
         let other = Self::other_base();
         let base = other.as_deref().unwrap_or(usual);
@@ -200,6 +207,7 @@ impl Engine {
             build.args(["--build-arg", &value]);
         }
         build.args(["--label", &format!("ai-box.source={source}")]);
+        build.args(["--label", &format!("ai-box.owner={}", names.prefix)]);
         if fresh {
             build.arg("--no-cache");
             if other.is_none() {
@@ -208,7 +216,15 @@ impl Engine {
         }
         let status = build.arg(&folder.path).stdout(std::io::stderr()).status().about(&self.name)?;
         sys::check_signals()?;
-        if status.success() { Ok(()) } else { stop("Building the box failed. The reason is above.") }
+        if !status.success() {
+            return stop("Building the box failed. The reason is above.");
+        }
+        // One from before there was a label
+        if let Some(old) = old.filter(|old| Some(old) != id().as_ref()) {
+            self.ask(["image", "rm", &old]);
+        }
+        self.remove_old_images(names);
+        Ok(())
     }
 
     /// Whether there is a box, built from this very program and with the tools that were picked.
@@ -234,12 +250,7 @@ impl Engine {
     }
 
     pub fn update(&self, names: &Names) -> Result<()> {
-        let id = || self.ask(["image", "inspect", &names.image, "--format", "{{.Id}}"]);
-        let old = id();
         self.build(names, &tools::chosen(names), true)?;
-        if let Some(old) = old.filter(|old| Some(old) != id().as_ref()) {
-            self.ask(["image", "rm", &old]);
-        }
         match self.claude_version(names) {
             Some(version) => say(format!("Done: {version}")),
             None => return stop("The new box doesn't work. Try again: ai-box update"),

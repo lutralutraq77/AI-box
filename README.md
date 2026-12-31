@@ -93,7 +93,9 @@ Claude can't use `apt`, because that needs administrator powers. You can add mor
 ai-box tools browser go imagemagick
 ```
 
-There are groups for a browser, C and C++, databases, documents, Go, Java, media, PHP, Ruby and Rust, and any other word is taken as the name of a [Debian package](https://packages.debian.org). The list replaces the one before. The box is built again, which takes a few minutes. If that fails, the box stays as it was. Sessions that run keep the old box.
+There are groups for a browser, C and C++, databases, documents, Go, Java, media, PHP, Ruby and Rust, and any other word is taken as the name of a [Debian package](https://packages.debian.org). The list replaces the one before, so name all that you want. The box is built again, which takes a few minutes. If that fails, the box stays as it was. Sessions that run keep the old box. The tools are for all your projects, and take room outside the limited space.
+
+The package sites of npm, Python and Rust are open from the start. For the others, allow what the project needs: `proxy.golang.org` and `sum.golang.org` for Go, `rubygems.org` and `index.rubygems.org` for Ruby, `repo.packagist.org` for PHP, `repo.maven.apache.org` for Java.
 
 ## Good to know
 

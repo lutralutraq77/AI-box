@@ -80,8 +80,8 @@ ai-box runs Claude Code in a closed container that sees only the folder you star
   ai-box log              the sites this project's last session asked for
   ai-box login            sign in again
   ai-box update           get the newest Claude Code
-  ai-box tools [names]    add a browser, other languages or any Debian package to the box
-                              (without a name: show the list; none: take them all out)
+  ai-box tools [names]    have exactly these extra tools in the box: a browser, other languages
+                              or any Debian package (without a name: show the list; none: no extras)
   ai-box forget           delete Claude's chat history for this project
   ai-box forget gone      delete it for all projects that are gone
   ai-box new <name>       make an empty project
