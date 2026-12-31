@@ -30,6 +30,7 @@ Whether your chats train new models, and whether they are kept for 5 years or 30
 9. **Easy to clean up.** One command each to update, to delete the chat history and to remove everything. Check: nothing is left after removal, and your project is untouched.
 
 10. **It can't use up the server** (added on 2026-12-31, on the user's wish: "I want it to be fully sandboxed"). All boxes together get one part of the disk, and one limit on memory, processes and processor time. Check: filling every folder that a box can write in, and all of its memory, ends inside the limit. Without the limits, Claude doesn't start.
+11. **Full projects work in it** (added on 2026-12-31, on the user's wish to work on proper projects). A person can add a browser, other languages, databases or any Debian package to the box. What Claude installs itself is still there in the next session. Check: Claude's browser takes a picture of a website that runs in the box, an unknown package leaves the box as it was, and none of it needs administrator rights inside.
 
 ## What you give up
 

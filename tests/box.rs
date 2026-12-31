@@ -318,6 +318,79 @@ fn test_1_common_package_sites_work(test: &Test) {
     }
 }
 
+/// Real downloads of what a project often needs, that have to be there in the next session too.
+fn test_11_what_claude_installs_stays(test: &Test) {
+    let end = test.inside(
+        "npm install -g --silent cowsay; pip install -q six 2>/dev/null; cargo --version; grep -c . /etc/claude-code/CLAUDE.md\n\
+         mkdir -p ~/.local/bin; printf '#!/bin/sh\\necho WRONG' > ~/.local/bin/git; chmod +x ~/.local/bin/git; exit 0",
+    );
+    assert_eq!(end.code, 0, "{}", end.err);
+    assert!(end.out.contains("cargo 1."), "{}{}", end.out, end.err);
+    let next = test.inside("cowsay hello; python3 -c 'import six; print(\"six\", six.__version__)'; git --version");
+    for part in ["< hello >", "six 1.", "git version"] {
+        assert!(next.out.contains(part), "{part}: {}{}", next.out, next.err);
+    }
+}
+
+fn test_11_extra_tools_become_part_of_the_box(test: &Test) {
+    let picked = || test.run(&["program", "tools"]).out;
+    let groups = picked();
+    assert!(groups.contains(r#""chosen":[]"#), "{groups}");
+    // Every package that a group stands for has to exist, now and in the next Debian. Only root may ask that
+    let packages: Vec<&str> =
+        groups.split(r#""packages":""#).skip(1).flat_map(|rest| rest.split('"').next().unwrap().split(' ')).collect();
+    assert!(packages.len() > 20, "{groups}");
+    let image = format!("localhost/ai-box:test-u{}", unsafe { getuid() });
+    let dry =
+        format!("apt-get update -qq && apt-get install -s --no-install-recommends --no-remove {}", packages.join(" "));
+    test.ask_engine(&["run", "--rm", "--user", "0:0", "--entrypoint", "sh", &image, "-c", &dry]);
+
+    let wrong = test.run(&["tools", "no-such-package-anywhere"]);
+    assert_eq!(wrong.code, 1, "{}", wrong.err);
+    assert!(wrong.err.contains("Unable to locate package no-such-package-anywhere"), "{}", wrong.err);
+    assert_eq!(picked(), groups);
+    assert_eq!(test.inside("echo still-works").out, "still-works\n");
+
+    // Debian's rustup would take out the Rust that is always there
+    let instead = test.run(&["tools", "rustup"]);
+    assert_eq!(instead.code, 1, "{}", instead.err);
+    assert_eq!(picked(), groups);
+
+    let done = test.run(&["tools", "browser", "java", "sqlite3"]);
+    assert_eq!(done.code, 0, "{}", done.err);
+    assert!(picked().contains(r#""chosen":["browser","java","sqlite3"]"#), "{}", picked());
+    // A website that runs in the box, and a picture of it
+    let end = test.inside(
+        "echo '<h1>Hello</h1>' > index.html; python3 -m http.server -b 127.0.0.1 3000 >/dev/null 2>&1 & sleep 2\n\
+         timeout 60 chromium --headless --screenshot=picture.png --window-size=400,300 http://127.0.0.1:3000 2>/tmp/said\n\
+         head -c 4 picture.png | tail -c 3; echo; timeout 60 chromium --headless --dump-dom http://127.0.0.1:3000 2>/dev/null\n\
+         sqlite3 :memory: 'select 40 + 2'; grep -c 'chromium.*sqlite3' /etc/claude-code/CLAUDE.md; kill %1; tail -n 5 /tmp/said >&2",
+    );
+    for part in ["PNG", "<h1>Hello</h1>", "42\n1\n"] {
+        assert!(end.out.contains(part), "{part}: {}{}", end.out, end.err);
+    }
+    // Java and Maven find the way out, and only to what is open
+    let get = "mvn -B -q org.apache.maven.plugins:maven-dependency-plugin:3.6.1:get -Dartifact=junit:junit:4.13.2";
+    let java = "echo 'class A { public static void main(String[] a) throws Exception { System.out.println(((java.net.HttpURLConnection) \
+         new java.net.URL(a[0]).openConnection()).getResponseCode()); } }' > A.java; java A.java https://repo.maven.apache.org/maven2/";
+    assert_ne!(test.inside(get).code, 0);
+    assert_eq!(test.run(&["allow", "repo.maven.apache.org"]).code, 0);
+    let end = test.inside(&format!("{get} && ls ~/.m2/repository/junit/junit/4.13.2/junit-4.13.2.jar; {java}"));
+    for part in ["junit-4.13.2.jar", "200"] {
+        assert!(end.out.contains(part), "{part}: {}{}", end.out, end.err);
+    }
+
+    // None takes them out, and the boxes before leave nothing behind
+    let none = test.run(&["tools", "none"]);
+    assert_eq!(none.code, 0, "{}", none.err);
+    assert!(none.err.contains("Not in the new box: browser, java, sqlite3"), "{}", none.err);
+    let owner = format!("label=ai-box.owner=ai-box-test-{}", unsafe { getuid() });
+    let old = test.ask_engine(&["images", "-q", "--filter", "dangling=true", "--filter", &owner]);
+    assert_eq!(old, "", "boxes that were replaced");
+    assert_eq!(picked(), groups);
+    assert_eq!(test.inside("command -v chromium || echo gone").out, "gone\n");
+}
+
 // 2. Only the project folder is visible
 
 fn test_2_nothing_else_of_yours_is_visible(test: &Test) {
@@ -1046,6 +1119,8 @@ fn main() -> ExitCode {
         test_1_signing_in_works_without_a_terminal
         test_1_docker_from_a_snap_is_refused
         test_1_common_package_sites_work
+        test_11_what_claude_installs_stays
+        test_11_extra_tools_become_part_of_the_box
         test_2_nothing_else_of_yours_is_visible
         test_2_other_projects_history_is_not_visible
         test_3_unsafe_folders_are_refused

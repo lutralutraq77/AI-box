@@ -15,6 +15,21 @@ RUN npm install -g @anthropic-ai/claude-code@latest \
  && npm cache clean --force \
  && claude --version
 
+# The extra tools that you picked with `ai-box tools`. None may take the place of what is there already. Java and
+# Maven don't look at HTTPS_PROXY, so they are told the way out in their own settings
+ARG TOOLS=""
+RUN if [ -n "${TOOLS}" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends --no-remove ${TOOLS} && rm -rf /var/lib/apt/lists/*; \
+    fi \
+ && if [ -f /etc/maven/settings.xml ]; then \
+      sed -i '/^  <\/proxies>/i <proxy><id>ai-box</id><active>true</active><protocol>http</protocol><host>127.0.0.1</host><port>3128</port><nonProxyHosts>localhost|127.*</nonProxyHosts></proxy>' /etc/maven/settings.xml; \
+    fi \
+ && for java in /etc/java-*-openjdk/net.properties; do if [ -f "$java" ]; then \
+      printf '\nhttp.proxyHost=127.0.0.1\nhttp.proxyPort=3128\nhttps.proxyHost=127.0.0.1\nhttps.proxyPort=3128\n' >>"$java"; \
+    fi; done \
+ && mkdir -p /etc/chromium.d \
+ && echo 'export CHROMIUM_FLAGS="$CHROMIUM_FLAGS --no-sandbox --disable-dev-shm-usage"' >/etc/chromium.d/ai-box
+
 # The user inside has the same number as you, so files in the project stay yours
 RUN (userdel -r node 2>/dev/null || true) \
  && groupadd -o -g "${BOX_GID}" claude \
@@ -22,9 +37,17 @@ RUN (userdel -r node 2>/dev/null || true) \
  && mkdir -p /work /etc/claude-code /run/ai-box
 
 COPY managed-settings.json /etc/claude-code/managed-settings.json
+COPY about.md /etc/claude-code/CLAUDE.md
 COPY ai-box /usr/local/lib/ai-box/ai-box
-RUN chmod 0644 /etc/claude-code/managed-settings.json \
+RUN chmod 0644 /etc/claude-code/managed-settings.json /etc/claude-code/CLAUDE.md \
  && chmod 0755 /usr/local/lib/ai-box/ai-box
+
+# What Claude installs goes to its home folder, the only place besides the project that stays. Its programs
+# come last, so that nothing in there takes the place of a program of the box.
+ENV NPM_CONFIG_PREFIX=/home/claude/.local \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
+    GEM_HOME=/home/claude/.local/share/gem \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/home/claude/.local/bin:/home/claude/.cargo/bin:/home/claude/go/bin:/home/claude/.local/share/gem/bin
 
 USER claude
 WORKDIR /work

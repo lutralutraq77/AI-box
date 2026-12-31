@@ -340,6 +340,7 @@ pub fn uninstall(engine: &Engine, names: &Names) -> Result<()> {
         return stop(format!("Couldn't delete these chat histories, so nothing else was removed: {}", kept.join(" ")));
     }
     engine.ask(["image", "rm", "-f", &names.image]);
+    engine.remove_old_images(names);
     if let Ok(base) = fs::read_to_string(base_file(names)) {
         engine.ask(["image", "rm", &base]);
     }

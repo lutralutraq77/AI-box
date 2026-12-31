@@ -18,3 +18,7 @@
 - **The rest of the box can't be written** (2026-12-31). So everything Claude writes is in the limited space. Claude's home moved there from the storage of Podman or Docker.
 - **Projects are copied, never moved** (2026-12-31). `ai-box move` leaves the old folder and the old chats where they are, so nothing can get lost.
 - **ai-box doesn't read large files that Claude made** (2026-12-31). It runs outside the limits, so a huge `.pem` file or git hook could have filled the server's memory. Such a file is hidden without looking. The guard's log stops at 1 MB for the same reason.
+- **Extra tools are part of the image, and only a person picks them** (2026-12-31). Letting Claude use `apt` would need administrator powers in the box. So `ai-box tools` builds the box again with Debian packages, and nothing about the walls changes. The names are checked before they reach the build, and a list only counts after the build worked.
+- **Claude is told what is in its box** (2026-12-31), in a file that it reads at every start and can't change. Without it, it tries `sudo apt install` first.
+- **Programs that Claude installed come last in the search order** (2026-12-31), so nothing in its home folder can take the place of git or of ai-box's own check.
+- **Chats are kept for ten years** (2026-12-31) instead of Claude Code's 30 days, so an old chat can be gone on with. `ai-box forget` still deletes them.

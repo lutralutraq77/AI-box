@@ -22,6 +22,7 @@ mod sys;
 #[cfg(test)]
 mod testing;
 mod tls;
+mod tools;
 mod walk;
 
 use std::ffi::OsString;
@@ -79,6 +80,8 @@ ai-box runs Claude Code in a closed container that sees only the folder you star
   ai-box log              the sites this project's last session asked for
   ai-box login            sign in again
   ai-box update           get the newest Claude Code
+  ai-box tools [names]    have exactly these extra tools in the box: a browser, other languages
+                              or any Debian package (without a name: show the list; none: no extras)
   ai-box forget           delete Claude's chat history for this project
   ai-box forget gone      delete it for all projects that are gone
   ai-box new <name>       make an empty project
@@ -127,6 +130,10 @@ fn run(args: Vec<OsString>) -> Result<u8> {
         "log" => session::show_log(&Project::here(&names)?)?,
         "login" => session::login(&names, &engine::find(&names)?)?,
         "update" => engine::find(&names)?.update(&names)?,
+        "tools" => {
+            let words: Vec<String> = args[1..].iter().map(|arg| arg.to_string_lossy().into_owned()).collect();
+            tools::command(&names, || engine::find(&names), &words)?;
+        }
         "limits" if second.is_none() && limits::is_set(&names) && store::limits_hold(&names) => {
             store::show_limits(&names)?;
         }
