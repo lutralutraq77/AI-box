@@ -14,15 +14,18 @@ use std::time::{Duration, Instant};
 
 use crate::engine::{Engine, TempFolder};
 use crate::folder::{Project, check_mount};
+use crate::limits::{self, Memory};
 use crate::names::Names;
 use crate::walk::{show, walk};
-use crate::{About, Result, Stop, engine, entry, git, json, say, screen, secrets, sites, stop, sys};
+use crate::{About, Result, Stop, engine, entry, git, json, say, screen, secrets, sites, stop, store, sys};
 
 const TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 /// The sites that are open for this session only
 const ONCE: &str = "rules/this-session";
 /// The exit code when a file with secrets changed and the box was stopped
 pub const SECRET_CHANGED: u8 = 96;
+/// What Linux says when it ended a program that wanted too much memory
+const OUT_OF_MEMORY: u8 = 137;
 const PROXY: &str = "http://127.0.0.1:3128";
 /// Where the program is inside the box
 const PROGRAM: &str = "/usr/local/lib/ai-box/ai-box";
@@ -53,6 +56,9 @@ struct Session<'a> {
     names: &'a Names,
     project: &'a Project,
     folder: TempFolder,
+    /// What the box writes to /tmp, in the space of AI Box
+    temporary: PathBuf,
+    memory: Memory,
     /// The start of both containers' names
     name: String,
     hidden: BTreeSet<PathBuf>,
@@ -65,6 +71,7 @@ impl Drop for Session<'_> {
         for part in ["box", "guard"] {
             self.engine.ask(["rm", "-f", &format!("{}-{part}", self.name)]);
         }
+        let _ = store::remove(&self.temporary);
     }
 }
 
@@ -147,11 +154,26 @@ fn remove_leftovers(engine: &Engine, names: &Names) {
             let _ = fs::remove_dir_all(entry.path());
         }
     }
+    for entry in fs::read_dir(names.space.join("tmp")).into_iter().flatten().flatten() {
+        // A copy that is still being made
+        let name = entry.file_name();
+        if name.as_bytes().strip_prefix(b"move-").is_some_and(|pid| still_running(&String::from_utf8_lossy(pid))) {
+            continue;
+        }
+        // Named after the folder of its session
+        let mut session = OsString::from("session.");
+        session.push(name);
+        if !names.data.join(session).exists() {
+            let _ = store::remove(&entry.path());
+        }
+    }
 }
 
 impl<'a> Session<'a> {
     fn new(engine: &'a Engine, names: &'a Names, project: &'a Project) -> Result<Session<'a>> {
         sys::catch_signals();
+        limits::need_space(names)?;
+        let memory = store::limit_boxes(engine, names)?;
         for folder in [&project.data, &project.config] {
             fs::create_dir_all(folder).about(folder.display())?;
         }
@@ -166,15 +188,35 @@ impl<'a> Session<'a> {
             names,
             project,
             folder,
+            temporary: names.space.join("tmp").join(&random),
+            memory,
             name: format!("{}-{random}", names.prefix),
             hidden: BTreeSet::new(),
             hidden_numbers: Vec::new(),
         };
+        for folder in [project.home.clone(), session.temporary.join("tmp"), session.temporary.join("var")] {
+            fs::create_dir_all(&folder).about("Can't write in the space of AI Box")?;
+        }
         session.start_guard()?;
+        session.check_limits()?;
         Ok(session)
     }
 
-    /// Options for every container: no administrator rights, and no way to get them.
+    /// The guard is in the group of all boxes. If that has its limits, Claude's container gets them too.
+    fn check_limits(&self) -> Result<()> {
+        let guard = format!("{}-guard", self.name);
+        let pid = self.engine.ask(["inspect", &guard, "--format", "{{.State.Pid}}"]).unwrap_or_default();
+        if !limits::check_group(&pid, &self.names.slice, self.memory)? {
+            say("This server doesn't let ai-box limit processor time, so a busy box can slow other things down.");
+        }
+        if limits::Disk::of(&self.names.space)?.is_almost_full() {
+            say("The space of AI Box is almost full. To see what takes it: ai-box limits");
+        }
+        Ok(())
+    }
+
+    /// Options for every container: no administrator rights and no way to get them, nothing to write on
+    /// but what is mounted, and the limits.
     fn options(&self) -> Options {
         let mut options = Options::default();
         options.add(["--rm", "--pull", "never", "--stop-timeout", "1", "--cap-drop", "ALL"]);
@@ -184,10 +226,14 @@ impl<'a> Session<'a> {
         options.add(["--user".to_string(), format!("{}:{}", self.names.user, sys::group())]);
         options.add(["--label".to_string(), format!("ai-box.owner={}", self.names.prefix)]);
         options.add(["--label".to_string(), format!("ai-box.pid={}", std::process::id())]);
+        options.add(["--read-only", "--cgroup-parent", &self.names.slice]);
+        options.add(["--pids-limit", &limits::PROCESSES_IN_A_BOX.to_string()]);
+        let memory = format!("{}m", self.memory.0);
+        options.add(["--memory", &memory, "--memory-swap", &memory]);
+        // What is left of a crashed program would be written by the server, outside the limits
+        options.add(["--ulimit", "core=0:0"]);
         if self.engine.is_podman() {
-            options.add(["--userns=keep-id", "--http-proxy=false"]);
-        } else {
-            options.add(["--pids-limit", "8192"]);
+            options.add(["--userns=keep-id", "--http-proxy=false", "--read-only-tmpfs=false"]);
         }
         options
     }
@@ -200,7 +246,7 @@ impl<'a> Session<'a> {
         write_always(folder, self.project)?;
 
         let mut options = self.options();
-        options.add(["-d", "--read-only", "--name", &format!("{}-guard", self.name)]);
+        options.add(["-d", "--name", &format!("{}-guard", self.name)]);
         options.mount(&folder.join("net"), Path::new("/net"), false)?;
         options.mount(&folder.join("log"), Path::new("/log"), false)?;
         options.mount(&folder.join("rules"), Path::new("/rules"), true)?;
@@ -231,7 +277,14 @@ impl<'a> Session<'a> {
         let folder = &self.folder.path;
         let mut options = self.options();
         options.add(["--network", "none", "--hostname", "ai-box", "--name", &format!("{}-box", self.name)]);
-        options.add(["--mount".to_string(), format!("type=volume,src={},dst=/home/claude", project.volume)]);
+        // Or the server would keep everything that the box ever printed
+        options.add(["--log-driver", "none"]);
+        // Shared memory, which browsers use. It counts as memory of the box.
+        options.add(["--tmpfs", "/dev/shm:rw,nosuid,nodev,size=1g,mode=1777"]);
+        options.mount(&project.home, Path::new("/home/claude"), false)?;
+        for (outside, inside) in [("tmp", "/tmp"), ("var", "/var/tmp")] {
+            options.mount(&self.temporary.join(outside), Path::new(inside), false)?;
+        }
         options.mount(&project.path, &project.inside, false)?;
         options.mount(&folder.join("net"), &run.join("net"), true)?;
         options.add([OsStr::new("--workdir"), project.inside.as_os_str()]);
@@ -314,7 +367,15 @@ impl<'a> Session<'a> {
         if let Some(token) = token {
             command.env(TOKEN, token);
         }
-        self.watch(command.spawn().about(&self.engine.name)?)
+        let code = self.watch(command.spawn().about(&self.engine.name)?)?;
+        if code == OUT_OF_MEMORY {
+            say(format!(
+                "Linux ended the box, most likely because it needed more than the {} GB of memory that all boxes \
+                 share. To change that: ai-box limits",
+                self.memory.0 / 1024
+            ));
+        }
+        Ok(code)
     }
 
     /// Waits for the box to end, and stops it when a secret file changes. Returns its exit code.
@@ -444,7 +505,7 @@ pub fn login(names: &Names, engine: &Engine) -> Result<()> {
             return stop("Signing in didn't work. Try again: ai-box login");
         }
         drop(session);
-        engine.ask(["volume", "rm", &project.volume]);
+        store::remove(&project.home)?;
     }
     eprint!("\nPaste the long token from above (starts with sk-ant-oat) and press Enter. It stays invisible: ");
     let _ = std::io::stderr().flush();
@@ -516,7 +577,7 @@ pub fn login_for_program(names: &Names, engine: &Engine) -> Result<()> {
     // First the box, because the reader waits for its end
     drop(session);
     let _ = reader.join();
-    engine.ask(["volume", "rm", &project.volume]);
+    store::remove(&project.home)?;
     ended?;
     match screen::token(&seen.lock().unwrap()) {
         Some(token) => store_token(names, &token),

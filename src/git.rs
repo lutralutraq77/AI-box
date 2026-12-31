@@ -4,10 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::folder::Project;
-use crate::walk::{Entry, show, walk};
+use crate::walk::{Entry, read_small, show, walk};
 use crate::{About, Result, say, sha256, stop};
 
 /// The files in a git folder that decide which programs git starts.
@@ -35,8 +36,12 @@ pub type Fingerprint = BTreeMap<String, String>;
 fn look(path: &Path) -> String {
     let link = fs::read_link(path).map(|to| to.as_os_str().as_bytes().escape_ascii().to_string()).unwrap_or_default();
     let is_file = fs::metadata(path).is_ok_and(|data| data.is_file());
-    let content = match is_file.then(|| fs::read(path)) {
-        Some(Ok(content)) => sha256::hex(&content),
+    let content = match is_file.then(|| read_small(path)) {
+        Some(Ok(Some(content))) => sha256::hex(&content),
+        // Nobody can choose the time of the last change, and nobody can change a file without it
+        Some(Ok(None)) => fs::metadata(path).map_or("unreadable".to_string(), |data| {
+            format!("{} {} {}.{}", data.ino(), data.len(), data.ctime(), data.ctime_nsec())
+        }),
         Some(Err(_)) => "unreadable".to_string(),
         None => String::new(),
     };
@@ -86,7 +91,11 @@ fn changes(project: &Project) -> Vec<String> {
     match walk(&project.path) {
         Ok(entries) => changed(&before, &fingerprint(project, &entries)),
         Err(_) => {
-            vec!["(a folder in this project is closed to reading now, so git's settings can't be checked)".into()]
+            vec![
+                "(a folder in this project is closed to reading now, or there are too many files, so git's settings \
+                 can't be checked)"
+                    .into(),
+            ]
         }
     }
 }
@@ -144,7 +153,10 @@ fn holds_password(line: &str) -> bool {
 pub fn check_passwords(entries: &[Entry]) -> Result<()> {
     for dir in folders(entries) {
         for file in ["config", "config.worktree"].map(|name| dir.join(name)) {
-            let Ok(text) = fs::read(&file) else { continue };
+            let Ok(text) = read_small(&file) else { continue };
+            let Some(text) = text else {
+                return stop(format!("{} is far too large for git's settings. Look at it first.", show(&file)));
+            };
             if String::from_utf8_lossy(&text).lines().any(holds_password) {
                 return stop(format!(
                     "There is a password or token in {}, and Claude could read it. Take it out first. \

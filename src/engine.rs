@@ -34,7 +34,11 @@ fn problem(engine: &Engine) -> Option<(&'static str, String)> {
         if version(&found).is_none_or(|found| found < OLDEST_PODMAN) {
             return Some(("old", format!("Podman {} is too old (4.3 or newer is needed).", found.trim())));
         }
-        return (!works).then(|| ("broken", "Podman is installed but doesn't work. See: podman info".to_string()));
+        if !works {
+            return Some(("broken", "Podman is installed but doesn't work. See: podman info".to_string()));
+        }
+        let found = "{{.Host.CgroupManager}} {{.Host.CgroupsVersion}} {{.Host.CgroupControllers}}";
+        return (!can_limit(&engine.ask(["info", "--format", found]).unwrap_or_default())).then(|| no_limits("Podman"));
     }
     if !works {
         return Some(("closed", "Docker is installed but you can't use it. See: docker info".to_string()));
@@ -47,11 +51,31 @@ fn problem(engine: &Engine) -> Option<(&'static str, String)> {
                 .to_string(),
         ));
     }
+    let found = "{{.CgroupDriver}} {{.CgroupVersion}} memory pids";
+    if !can_limit(&engine.ask(["info", "--format", found]).unwrap_or_default()) {
+        return Some(no_limits("Docker"));
+    }
     let security = engine.ask(["info", "--format", "{{.SecurityOptions}}"]);
     // Its user in the box would be the administrator of the box
     security
         .is_none_or(|text| text.contains("rootless"))
         .then(|| ("rootless", "Docker without administrator rights isn't supported. Install Podman.".to_string()))
+}
+
+fn no_limits(name: &str) -> (&'static str, String) {
+    let text = format!(
+        "{name} can't limit the memory of a box here. That needs a server that starts with systemd and has cgroup \
+         version 2, as Debian 12, Ubuntu 22.04 and Fedora have, and a normal sign-in instead of su or sudo."
+    );
+    ("unlimited", text)
+}
+
+/// Whether it can put boxes in a group with limits: who makes the groups, which version, and what can be
+/// limited.
+fn can_limit(found: &str) -> bool {
+    let mut words = found.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty());
+    let (by, version, what) = (words.next(), words.next(), words.collect::<Vec<_>>());
+    by == Some("systemd") && matches!(version, Some("2" | "v2")) && what.contains(&"memory") && what.contains(&"pids")
 }
 
 /// Whether Docker keeps its things where a snap has to.
@@ -87,6 +111,15 @@ pub fn look(names: &Names) -> std::result::Result<Engine, Vec<(&'static str, Str
         }
     }
     Err(problems)
+}
+
+/// For what needs no limits, such as removing AI Box: an engine without them will do.
+pub fn find_for_cleaning(names: &Names) -> Result<Engine> {
+    let mut all = candidates();
+    match all.find(|(_, problem)| problem.as_ref().is_none_or(|(kind, _)| *kind == "unlimited")) {
+        Some((engine, _)) if names.user != 0 => Ok(engine),
+        _ => find(names),
+    }
 }
 
 pub fn find(names: &Names) -> Result<Engine> {
@@ -237,6 +270,14 @@ mod tests {
     fn docker_from_a_snap() {
         assert!(is_snap("/var/snap/docker/common/var-lib-docker"));
         assert!(!is_snap("/var/lib/docker") && !is_snap("/srv/var/snap/docker"));
+    }
+
+    #[test]
+    fn who_can_limit_a_box() {
+        assert!(can_limit("systemd v2 [cpu memory pids]") && can_limit("systemd 2 memory pids"));
+        for not in ["", "cgroupfs 2 memory pids", "systemd 1 memory pids", "systemd v2 [cpu]", "systemd v2 [memory]"] {
+            assert!(!can_limit(not), "{not}");
+        }
     }
 
     #[test]

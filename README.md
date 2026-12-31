@@ -2,13 +2,13 @@
 
 Run Claude Code on a Linux server without letting it near your personal files.
 
-You go to a project's folder and type `ai-box`. Claude Code starts in a closed container that sees that folder and nothing else of yours, with its extra reporting switched off and almost all of the network blocked.
+You go to a project's folder and type `ai-box`. Claude Code starts in a closed container that sees that folder and nothing else of yours, with its extra reporting switched off, almost all of the network blocked, and a limit on how much of the server it can use.
 
 **What it can't do:** Claude Code always sends your prompts, and the files Claude reads, [to Anthropic](https://code.claude.com/docs/en/data-usage). No sandbox changes that. ai-box limits what there is to read. Whether your chats are used to train new models, and whether they are kept for 5 years or 30 days, is a switch only you can set: [your privacy settings](https://claude.ai/settings/data-privacy-controls).
 
 ## Install
 
-You need a Linux server, a normal user on it (not root), a Claude plan (Pro or higher), and git.
+You need a Linux server that starts with systemd, a normal user on it (not root) that may use `sudo` once, a Claude plan (Pro or higher), and git.
 
 1. Install Podman, a program that runs containers without administrator rights. On Debian 12 or Ubuntu 24.04 and newer:
 
@@ -24,12 +24,21 @@ You need a Linux server, a normal user on it (not root), a Claude plan (Pro or h
    git clone https://github.com/lutralutraq77/claude-box ai-box && bash ai-box/install.sh
    ```
 
-3. Go to a project and start:
+3. Give all boxes together their part of the server. The number is the disk space in GB; `sudo` asks for your password:
 
    ```
-   cd my-project
+   ai-box limits 50
+   ```
+
+4. Make a project and start:
+
+   ```
+   ai-box new my-project
+   cd /srv/ai-box/$USER/projects/my-project
    ai-box
    ```
+
+   For a project that you have already, type `ai-box move` in its folder. It is copied, and the old folder stays as it is.
 
 The first start downloads and builds the box, which takes a few minutes and about 2 GB. Then it asks you to sign in: open the link it shows on any computer, paste the code back, and paste the long token that appears. That is needed once a year.
 
@@ -47,26 +56,35 @@ The installer builds ai-box from the code you cloned, in a container without a n
 | `ai-box allow github.com` | let this project reach a site (`allow` alone shows the list, `block` takes one off) |
 | `ai-box log` | see which sites the last session asked for |
 | `ai-box login` | sign in again |
+| `ai-box new my-project` | make an empty project |
+| `ai-box move` | copy the project in this folder into the space of AI Box |
+| `ai-box limits` | see how much space is left, and what each project takes |
+| `ai-box limits 80 12` | give all boxes together 80 GB of disk space and 12 GB of memory |
 | `ai-box update` | get the newest Claude Code |
 | `ai-box forget` | delete Claude's chat history for this project |
-| `ai-box uninstall` | remove ai-box and everything it stored |
+| `ai-box forget gone` | delete it for projects whose folder is gone |
+| `ai-box uninstall` | remove ai-box and everything it stored. Your projects go to `~/ai-box-projects` |
 
 Other programs, such as the AI Box plugin of a dashboard, ask it things with `ai-box program`, which lists what there is. A project whose sites were chosen there gets only those: npm, PyPI and crates.io are closed until they are switched on.
 
 To get a newer ai-box itself: `git pull` in the folder you cloned, then `bash install.sh`.
 
+**Coming from an ai-box without limits?** Your sign-in stays. Type `ai-box limits 50` once, then `ai-box move` in the folder of each project. Its chats and its list of sites come along. When the new one works, type `ai-box forget` in the old folder to delete the old chats, and delete the folder yourself.
+
 ## What it does
 
-- **Files.** Only the project's folder is in the box. It refuses to start in your home folder, hidden folders, system folders and other places that hold more than one project.
+- **Limits.** All boxes together can't use more of the server than you gave them. The disk space is reserved for them, so when it is full, only AI Box runs out. It can grow later, but not shrink. The memory is half of the server's, unless you choose. Swapping is off for them, one processor core always stays free, and the rest of the server goes first when both are busy. Everything a box can write, with its temporary files, is in that space.
+- **Files.** Only the project's folder is in the box, and it has to be in the space of AI Box. It refuses to start in your home folder, hidden folders, system folders and other places that hold more than one project.
 - **Secrets in the project.** These look empty to Claude: `.env*` and `*.env` files, SSH keys, `.netrc`, `.git-credentials`, `*.p12`, `*.pfx`, `*.kdbx`, and `*.pem`, `*.key` and `.npmrc` files that hold a private key or password. Files that are closed to reading are hidden too. Files ending in `.example`, `.sample` or `.template` stay readable.
 - **Network.** The box has no network connection. Its only way out is a guard outside it, which passes on encrypted connections to Claude's own addresses, npm, PyPI and crates.io. Your home network is always blocked, even through an allowed name.
 - **Reporting.** Usage statistics, error reports, surveys and `/feedback` are off, in settings that neither Claude nor a project can change.
 - **Rights.** Claude runs as a normal user without any administrator powers, and can't reach Podman or Docker.
 - **History.** Each project has its own chat history, so Claude can't read one project's chats from another.
-- **Safe by default.** Before Claude starts, the box checks that the network is closed and the secrets are hidden. If not, it doesn't start.
+- **Safe by default.** Before Claude starts, the box checks that the network is closed, the secrets are hidden and the limits work. If not, it doesn't start.
 
 ## Good to know
 
+- **What the limits don't cover.** The box program itself, about 2 GB, is outside the space, and only you can change it. The speed of the disk and of the internet connection is shared with the server. A box that uses all the memory can end the work of your other boxes, but nothing else.
 - **Claude can change and delete everything in the project's folder**, including its git history. Keep a copy elsewhere, such as on GitHub.
 - **Look at Claude's changes before you run them outside the box.** A build file or script that Claude wrote runs with your own rights there. git's own hooks and settings are locked, and you get a warning if new ones appear or something changed. The warning comes after the session, so read it before you use git there.
 - **Don't edit a secret file while Claude is running in that project.** Saving it takes the cover off, so ai-box stops the session within about a second. `ai-box --continue` picks it up again.
